@@ -33,6 +33,7 @@ const REPORT_STYLE: Record<ReportStatus, { icon: string; color: string; word: st
   progress: { icon: "…", color: "accent", word: "reports progress" },
   blocked: { icon: "!", color: "warning", word: "is blocked" },
   failed: { icon: "✗", color: "error", word: "failed" },
+  interrupted: { icon: "■", color: "warning", word: "was interrupted" },
 };
 
 function itemHeader(item: TeamItem, theme: UiTheme): string {

@@ -56,6 +56,17 @@ export function countPending(inboxDir: string): number {
   }
 }
 
+/** Send time of the oldest file waiting in new/, read from its id; undefined when none waits. */
+export function oldestPendingAt(inboxDir: string): number | undefined {
+  try {
+    const first = readdirSync(join(inboxDir, "new")).filter((f) => f.endsWith(".json")).sort()[0];
+    const ts = first ? Number(first.slice(0, 13)) : NaN;
+    return Number.isFinite(ts) ? ts : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function markDelivered(inboxDir: string, id: string): void {
   try {
     renameSync(join(inboxDir, "new", `${id}.json`), join(inboxDir, "cur", `${id}.json`));
@@ -65,12 +76,17 @@ export function markDelivered(inboxDir: string, id: string): void {
 }
 
 /** Keep long bodies out of the context window: inline a prefix and spill the full text to a file. */
-export function prepareBody(spill: string, id: string, body: string): { body: string; spillPath?: string } {
-  if (body.length <= BODY_INLINE_LIMIT) return { body };
+export function prepareBody(
+  spill: string,
+  id: string,
+  body: string,
+  limit: number = BODY_INLINE_LIMIT,
+): { body: string; spillPath?: string } {
+  if (body.length <= limit) return { body };
   mkdirSync(spill, { recursive: true });
   const spillPath = join(spill, `${id}.md`);
   writeFileSync(spillPath, body, "utf8");
-  return { body: body.slice(0, BODY_INLINE_LIMIT), spillPath };
+  return { body: body.slice(0, limit), spillPath };
 }
 
 export function writeControl(controlDir: string, action: ControlAction): void {

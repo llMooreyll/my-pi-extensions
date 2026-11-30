@@ -7,6 +7,8 @@ export const TEARDOWN_CLOSE_MS = 15_000;
 /** How long a quitting lead waits for members to exit before its own process ends. */
 export const QUIT_TEARDOWN_WAIT_MS = 5000;
 export const BODY_INLINE_LIMIT = 2000;
+/** The lead's tasks and messages are inlined up to this size, so members need not read a spill file. */
+export const LEAD_TO_MEMBER_INLINE_LIMIT = 20_000;
 export const LEAD_SUMMARY_LIMIT = 600;
 export const CC_PREVIEW_LIMIT = 200;
 export const PEER_HOP_LIMIT = 6;

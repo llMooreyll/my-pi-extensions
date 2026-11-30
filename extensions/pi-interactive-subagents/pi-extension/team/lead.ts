@@ -7,7 +7,7 @@
  */
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -21,11 +21,13 @@ import {
   surfaceWindowId,
 } from "../subagents/cmux.ts";
 import { type BackgroundAgent, backgroundRowClick, setBackgroundAgentSource } from "../subagents/background.ts";
+import { resolveModelChoice, THINKING_LEVELS } from "../subagents/model-chain.ts";
 import {
   DENIED_FOR_MEMBERS,
   LEAD_MONITOR_MS,
   LEAD_POLL_MS,
   LEAD_SUMMARY_LIMIT,
+  LEAD_TO_MEMBER_INLINE_LIMIT,
   MEMBER_NAME_RE,
   MEMBER_TOOL_NAMES,
   QUIT_TEARDOWN_WAIT_MS,
@@ -62,6 +64,7 @@ import {
   listPending,
   markDelivered,
   newMessageId,
+  oldestPendingAt,
   prepareBody,
   writeControl,
   writeMessage,
@@ -104,10 +107,6 @@ import type {
 
 export interface TeamLeadDeps {
   loadAgentDefaults(agentName: string): any;
-  resolveModelChain(
-    spec: string | undefined,
-    registry: any,
-  ): { primary?: string; fallbacks: string[]; unavailable: string[] };
   getArtifactDir(sessionDir: string, sessionId: string): string;
   getShellReadyDelayMs(): number;
 }
@@ -118,6 +117,12 @@ type CleanupResult = "none" | "removed" | "kept-dirty" | "kept-unintegrated";
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function formatAge(ms: number): string {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  return `${Math.floor(seconds / 60)}m${String(seconds % 60).padStart(2, "0")}s`;
 }
 
 /**
@@ -539,23 +544,39 @@ export function registerTeamLead(pi: ExtensionAPI, deps: TeamLeadDeps): void {
       name: Type.String({
         description: "Member name: lowercase letters, digits and dashes; unique among live members",
       }),
-      agent: Type.String({ description: "Agent definition to use (e.g. scout, reviewer, worker)" }),
-      task: Type.String({ description: "First task for the member" }),
+      agent: Type.String({
+        description:
+          "Agent definition name, from .pi/agents/ or ~/.pi/agent/agents/. Its body, tools, model and thinking are defaults; " +
+          "model and thinking given here win. An agent with edit/write tools needs write: true.",
+      }),
+      task: Type.String({
+        description:
+          "First task: goal, constraints, and the file paths and sections to read. Reference what is already in files instead of restating it.",
+      }),
       write: Type.Optional(
         Type.Boolean({
           description:
-            "true: the member gets its own git worktree and may edit and commit there. Default false (read-only).",
+            "true: the member gets its own git worktree and may edit and commit there; needs a git repository. " +
+            "The worktree starts from a snapshot of the current working tree, including uncommitted and untracked files. Default false (read-only).",
         }),
       ),
       model: Type.Optional(
         Type.String({
           description:
-            "Model override; comma-separated list = ordered fallback chain. Only with the user's consent.",
+            "Exact provider/id, or a model id only one provider offers; comma-separated = ordered fallback chain, " +
+            "tried before the agent's own models. A wrong name fails at once with the usable models listed. " +
+            "Set the thinking level with `thinking`, not a suffix. Only with the user's consent.",
+        }),
+      ),
+      thinking: Type.Optional(
+        Type.Union(THINKING_LEVELS.map((level) => Type.Literal(level)), {
+          description: "Thinking level of the primary model; overrides a :level suffix in model and the agent's thinking.",
         }),
       ),
       link: Type.Optional(
         Type.Array(Type.String(), {
-          description: "Git-ignored paths (e.g. node_modules) to symlink into the worktree. write members only.",
+          description:
+            "Git-ignored paths (e.g. node_modules, .venv) to symlink into the worktree; their contents are shared with the main tree. write members only.",
         }),
       ),
       approveProject: Type.Optional(
@@ -581,7 +602,6 @@ export function registerTeamLead(pi: ExtensionAPI, deps: TeamLeadDeps): void {
 
       const defs = deps.loadAgentDefaults(params.agent);
       if (!defs) return failResult(`Unknown agent "${params.agent}".`);
-      if (defs.cli === "claude") return failResult("Claude Code agents cannot be team members.");
 
       const denied = new Set<string>(
         String(defs.denyTools ?? "")
@@ -598,13 +618,12 @@ export function registerTeamLead(pi: ExtensionAPI, deps: TeamLeadDeps): void {
       }
       const allowlist = requested.length > 0 ? [...new Set([...requested, ...MEMBER_TOOL_NAMES])].join(",") : null;
 
-      const chain = deps.resolveModelChain(params.model ?? defs.model, ctx.modelRegistry);
-      if (!chain.primary && chain.unavailable.length > 0) {
-        return failResult(
-          `None of the configured models is usable: ${chain.unavailable.join(", ")}. ` +
-            `Ask the user which model to use; do not pick a model yourself.`,
-        );
-      }
+      const chain = resolveModelChoice(
+        { requested: params.model, agentModel: defs.model, thinking: params.thinking, agentThinking: defs.thinking },
+        ctx.modelRegistry,
+      );
+      if (!chain.ok) return failResult(chain.error);
+      const thinking = chain.thinking;
 
       let repo = null as ReturnType<typeof getRepoInfo>;
       if (write) {
@@ -693,7 +712,7 @@ export function registerTeamLead(pi: ExtensionAPI, deps: TeamLeadDeps): void {
         writeFileSync(systemPath, [defs.body ?? "", appendix].filter(Boolean).join("\n\n"), "utf8");
 
         const id = newMessageId();
-        const prepared = prepareBody(spillDir(currentRunDir), id, params.task);
+        const prepared = prepareBody(spillDir(currentRunDir), id, params.task, LEAD_TO_MEMBER_INLINE_LIMIT);
         writeMessage(memberInbox(currentRunDir, instanceId), {
           id,
           ts: Date.now(),
@@ -734,9 +753,8 @@ export function registerTeamLead(pi: ExtensionAPI, deps: TeamLeadDeps): void {
           "--name", shellEscape(`<team:${name}>`),
           "-e", shellEscape(MEMBER_ENTRY),
         ];
-        if (chain.primary) {
-          args.push("--model", shellEscape(defs.thinking ? `${chain.primary}:${defs.thinking}` : chain.primary));
-        }
+        if (chain.primary) args.push("--model", shellEscape(chain.primary));
+        if (thinking) args.push("--thinking", shellEscape(thinking));
         args.push("--append-system-prompt", shellEscape(systemPath));
         if (allowlist) args.push("--tools", shellEscape(allowlist));
         args.push(params.approveProject ? "--approve" : "--no-approve");
@@ -760,7 +778,7 @@ export function registerTeamLead(pi: ExtensionAPI, deps: TeamLeadDeps): void {
       }
 
       const lines = [
-        `Team member "${name}" (${params.agent}) started; it is working on its first task. ` +
+        `Team member "${name}" (${params.agent}, model: ${chain.summary}) started; it is working on its first task. ` +
           `Its reports arrive automatically as team messages — do not poll.`,
       ];
       if (write) lines.push(`Worktree: ${worktree}`, `Branch: ${branch}`);
@@ -777,19 +795,19 @@ export function registerTeamLead(pi: ExtensionAPI, deps: TeamLeadDeps): void {
     promptSnippet: "Send a message to a live team member.",
     parameters: Type.Object({
       to: Type.String({ description: "Member name" }),
-      message: Type.String(),
-      urgent: Type.Optional(Type.Boolean({ description: "Deliver at the member's next step instead of after its current run" })),
+      message: Type.String({ description: "Delivered at the member's next step, or starts a new turn when it is idle" }),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       ctxRef = ctx;
       const to = params.to.trim();
       const m = findMember(to, false);
       if (!m || !runDir) return failResult(`No live team member named "${to}".`);
-      const state = readStatus(m)?.state;
+      const status = readStatus(m);
+      const state = status?.state;
       if (state === "stopped" || state === "left") return failResult(`Member "${to}" is no longer running.`);
       try {
         const id = newMessageId();
-        const prepared = prepareBody(spillDir(runDir), id, params.message);
+        const prepared = prepareBody(spillDir(runDir), id, params.message, LEAD_TO_MEMBER_INLINE_LIMIT);
         writeMessage(memberInbox(runDir, m.instanceId), {
           id,
           ts: Date.now(),
@@ -798,12 +816,16 @@ export function registerTeamLead(pi: ExtensionAPI, deps: TeamLeadDeps): void {
           kind: "message",
           body: prepared.body,
           spillPath: prepared.spillPath,
-          urgent: params.urgent,
         });
       } catch (err) {
         return failResult(`Could not send the message: ${(err as Error).message}`);
       }
-      return okResult(`Sent to ${to}. Its reply arrives automatically.`);
+      let delivery: string;
+      if (!status) delivery = "it reads the message once it has started";
+      else if (state === "working") {
+        delivery = `it is working (for ${formatAge(Date.now() - status.updatedAt)}) and reads the message at its next step`;
+      } else delivery = "it starts a new turn with the message";
+      return okResult(`Sent to ${to}; ${delivery}. Its reply arrives automatically.`);
     },
   });
 
@@ -811,16 +833,30 @@ export function registerTeamLead(pi: ExtensionAPI, deps: TeamLeadDeps): void {
     name: "team_list",
     ...teamToolRenderers("team_list", { describe: () => "" }),
     label: "Team List",
-    description: "List team members with their state, agent, branch and last update.",
+    description:
+      "List team members with their state, agent, branch, last session activity and messages not yet read.",
     promptSnippet: "List team members and their state.",
     parameters: Type.Object({}),
     async execute() {
       if (!roster || roster.members.length === 0) return okResult("No team members.");
+      const now = Date.now();
       const lines = roster.members.map((m) => {
         const status = readStatus(m);
         const state = m.ended ?? status?.state ?? "starting";
-        const age = status ? `${Math.max(0, Math.round((Date.now() - status.updatedAt) / 1000))}s ago` : "n/a";
-        let line = `${m.name} | ${state} | ${m.agent} | write: ${m.write ? "yes" : "no"} | ${m.branch ?? "-"} | updated ${age}`;
+        const since = status ? `${state} for ${formatAge(now - status.updatedAt)}` : state;
+        let line = `${m.name} | ${since} | ${m.agent} | write: ${m.write ? "yes" : "no"} | ${m.branch ?? "-"}`;
+        if (!m.ended) {
+          // The session file grows with every message, so its mtime shows a working member is alive.
+          try {
+            line += ` | last activity ${formatAge(now - statSync(m.sessionFile).mtimeMs)} ago`;
+          } catch {}
+          if (runDir) {
+            const inbox = memberInbox(runDir, m.instanceId);
+            const pending = countPending(inbox);
+            const oldest = oldestPendingAt(inbox);
+            if (pending > 0) line += ` | unread ${pending}${oldest ? ` (oldest ${formatAge(now - oldest)})` : ""}`;
+          }
+        }
         if (status?.lastError) line += ` | error: ${status.lastError}`;
         return line;
       });
@@ -843,7 +879,7 @@ export function registerTeamLead(pi: ExtensionAPI, deps: TeamLeadDeps): void {
       } catch (err) {
         return failResult(`Could not interrupt: ${(err as Error).message}`);
       }
-      return okResult(`Interrupt requested for ${m.name}.`);
+      return okResult(`Interrupt requested for ${m.name}; it reports back when it has stopped.`);
     },
   });
 

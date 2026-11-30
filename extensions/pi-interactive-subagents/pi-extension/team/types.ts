@@ -1,5 +1,5 @@
 export type MessageKind = "task" | "message" | "report" | "question" | "cc";
-export type ReportStatus = "done" | "progress" | "blocked" | "failed";
+export type ReportStatus = "done" | "progress" | "blocked" | "failed" | "interrupted";
 export type MemberState = "idle" | "working" | "awaiting_lead" | "failed" | "stopped" | "left";
 export type MemberEnd = "stopped" | "left" | "lost";
 export type ControlAction = "stop" | "teardown" | "interrupt";

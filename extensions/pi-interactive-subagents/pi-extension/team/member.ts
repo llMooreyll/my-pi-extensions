@@ -44,8 +44,12 @@ export default function teamMember(pi: ExtensionAPI) {
   let active = false;
   let state: MemberState = "idle";
   const delivered = new Set<string>();
+  // Sent while a run was active and not yet in the session. An abort clears Pi's
+  // queue, so ids still here when the run settles are released for redelivery.
+  const queued = new Set<string>();
   let leadMessagesThisRun = 0;
   let reportedThisRun = false;
+  let interruptedByLead = false;
   let shutdownAfterSettle = false;
   let lastRunMessages: any[] | undefined;
   const peerHops = new Map<string, number>();
@@ -184,6 +188,14 @@ export default function teamMember(pi: ExtensionAPI) {
           return;
         }
         if (command.action === "interrupt") {
+          if (ctx.isIdle()) {
+            // No run will settle, so answer now: the lead may be waiting for confirmation.
+            try {
+              sendToLead("report", "Nothing to interrupt; already idle.", { reportStatus: "interrupted" });
+            } catch {}
+            continue;
+          }
+          interruptedByLead = true;
           ctx.abort();
           continue;
         }
@@ -205,7 +217,9 @@ export default function teamMember(pi: ExtensionAPI) {
         return;
       }
 
-      const urgent = pending.some((m) => m.urgent);
+      // The lead's messages always steer: a follow-up waits until the member stops
+      // calling tools, which can take most of a long run.
+      const steer = pending.some((m) => m.urgent || m.from === "lead");
       const message = {
         customType: TEAM_MESSAGE_TYPE,
         content: formatBatch(pending),
@@ -218,9 +232,12 @@ export default function teamMember(pi: ExtensionAPI) {
           ),
         },
       };
-      if (ctx.isIdle()) pi.sendMessage(message, { triggerTurn: true, deliverAs: "steer" });
-      else pi.sendMessage(message, { triggerTurn: true, deliverAs: urgent ? "steer" : "followUp" });
-      for (const m of pending) delivered.add(m.id);
+      const idle = ctx.isIdle();
+      pi.sendMessage(message, { triggerTurn: true, deliverAs: idle || steer ? "steer" : "followUp" });
+      for (const m of pending) {
+        delivered.add(m.id);
+        if (!idle) queued.add(m.id);
+      }
       pendingCount = 0;
       if (pending.some((m) => m.from === "lead") && (state === "failed" || state === "awaiting_lead")) {
         setState("working");
@@ -283,8 +300,11 @@ export default function teamMember(pi: ExtensionAPI) {
     if (m?.role !== "custom" || m.customType !== TEAM_MESSAGE_TYPE) return;
     for (const item of m.details?.messages ?? []) {
       markDelivered(inbox, String(item.id));
+      queued.delete(String(item.id));
       if (item.from === "lead") {
         leadMessagesThisRun++;
+        // A report counts only for the lead messages seen before it.
+        reportedThisRun = false;
         peerHops.clear();
       } else {
         peerHops.set(String(item.from), Number(item.hop) || 1);
@@ -339,26 +359,32 @@ export default function teamMember(pi: ExtensionAPI) {
 
   (pi as any).on("agent_settled", (event: any, ctx: ExtensionContext) => {
     if (!active) return;
+    // A settled run has drained Pi's queues, or an abort cleared them: whatever is
+    // still unconfirmed never reached the session and is sent again by the next tick.
+    for (const id of queued) delivered.delete(id);
+    queued.clear();
     if (shutdownAfterSettle) {
       ctx.shutdown();
       return;
     }
-    if (
-      !event.aborted &&
-      leadMessagesThisRun > 0 &&
-      !reportedThisRun &&
-      state !== "failed" &&
-      state !== "awaiting_lead"
-    ) {
-      try {
-        sendToLead("report", lastAssistantText(lastRunMessages) || "(no final message)", {
-          reportStatus: "done",
+    const owesLead =
+      leadMessagesThisRun > 0 && !reportedThisRun && state !== "failed" && state !== "awaiting_lead";
+    const last = lastAssistantText(lastRunMessages);
+    try {
+      if (event.aborted && (owesLead || interruptedByLead)) {
+        // Without this the lead could wait for a reply that never comes.
+        const by = interruptedByLead ? "by the lead" : "in the member's pane";
+        sendToLead("report", `Interrupted ${by}; now idle.${last ? `\nLast message:\n${last}` : ""}`, {
+          reportStatus: "interrupted",
         });
-      } catch {}
-    }
+      } else if (!event.aborted && owesLead) {
+        sendToLead("report", last || "(no final message)", { reportStatus: "done" });
+      }
+    } catch {}
     if (state !== "failed" && state !== "awaiting_lead") setState("idle");
     leadMessagesThisRun = 0;
     reportedThisRun = false;
+    interruptedByLead = false;
   });
 
   pi.registerTool({
@@ -381,7 +407,8 @@ export default function teamMember(pi: ExtensionAPI) {
       } catch (err) {
         return failResult(`Could not send the report: ${(err as Error).message}`);
       }
-      reportedThisRun = true;
+      // A progress note is not the answer: the run's final message is still forwarded.
+      if (params.status !== "progress") reportedThisRun = true;
       return okResult("Report sent to the lead.");
     },
   });

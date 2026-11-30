@@ -10,8 +10,6 @@ import {
   writeFileSync,
   existsSync,
   mkdirSync,
-  copyFileSync,
-  unlinkSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import {
@@ -26,7 +24,6 @@ import {
   shellEscape,
   renameCurrentTab,
   renameWorkspace,
-  readScreen,
   setMuxSessionId,
   surfaceWindowId,
   agentWindowEnvParts,
@@ -63,6 +60,7 @@ import {
   type SubagentActivityState,
 } from "./activity.ts";
 import { registerTeamLead } from "../team/lead.ts";
+import { resolveModelChoice, THINKING_LEVELS, type ThinkingLevel } from "./model-chain.ts";
 import { borderBottom, borderLine, borderTop, identityPaint, type Paint } from "./banner.ts";
 
 /** Absolute path to `pi-extension/subagents`. https://github.com/nodejs/node/issues/37845 */
@@ -110,7 +108,14 @@ const SubagentParams = Type.Object({
   model: Type.Optional(
     Type.String({
       description:
-        "Model override (overrides agent default). A comma-separated list of exact provider/id entries is an ordered fallback chain.",
+        "Exact provider/id, or a model id only one provider offers; comma-separated = ordered fallback chain, " +
+        "tried before the agent's own models. A wrong name fails at once with the usable models listed. " +
+        "Set the thinking level with `thinking`, not a suffix.",
+    }),
+  ),
+  thinking: Type.Optional(
+    Type.Union(THINKING_LEVELS.map((level) => Type.Literal(level)), {
+      description: "Thinking level of the primary model; overrides a :level suffix in model and the agent's thinking.",
     }),
   ),
   skills: Type.Optional(
@@ -137,12 +142,6 @@ const SubagentParams = Type.Object({
         "Mark the subagent as interactive (long-running, user drives the conversation in its own pane). When true, the main session is not woken by status transitions (stalled/recovered) for this subagent. If omitted, falls back to the agent's `interactive` frontmatter, otherwise the inverse of `auto-exit` (agents that auto-exit are autonomous and get stall pings; agents that don't are interactive and stay quiet).",
     }),
   ),
-  resumeSessionId: Type.Optional(
-    Type.String({
-      description:
-        "Resume a previous Claude Code session by its ID. Loads the conversation history and continues where it left off. The session ID is returned in details of every claude tool call. Use this to retry cancelled runs or ask follow-up questions.",
-    }),
-  ),
 });
 
 type SubagentSessionMode = "standalone" | "lineage-only" | "fork";
@@ -159,7 +158,6 @@ interface AgentDefaults {
   systemPromptMode?: "append" | "replace";
   sessionMode?: SubagentSessionMode;
   cwd?: string;
-  cli?: string;
   body?: string;
   disableModelInvocation?: boolean;
 }
@@ -263,7 +261,6 @@ function parseAgentDefinition(content: string, fallbackName: string): AgentDefin
     interactive: parseOptionalBoolean(getFrontmatterValue(frontmatter, "interactive")),
     sessionMode: parseSessionMode(getFrontmatterValue(frontmatter, "session-mode")),
     cwd: getFrontmatterValue(frontmatter, "cwd"),
-    cli: getFrontmatterValue(frontmatter, "cli"),
     body: body || undefined,
     disableModelInvocation:
       getFrontmatterValue(frontmatter, "disable-model-invocation")?.toLowerCase() === "true",
@@ -389,41 +386,6 @@ function loadAgentDefaults(agentName: string): AgentDefaults | null {
   return null;
 }
 
-type ModelAvailability = Pick<ExtensionContext["modelRegistry"], "find" | "hasConfiguredAuth">;
-
-interface ModelChainResolution {
-  /** Model passed to `--model`; undefined leaves the child on Pi's default model. */
-  primary?: string;
-  /** Remaining usable models, tried in order by the child after a turn fails. */
-  fallbacks: string[];
-  /** Listed models that are unknown or have no configured credentials. */
-  unavailable: string[];
-}
-
-/**
- * A comma-separated `model` value is an ordered fallback chain. Chain entries
- * must be exact `provider/id` pairs; entries missing from the registry or
- * lacking credentials are skipped. A single value keeps the old pass-through so
- * Pi's CLI can still resolve partial model names.
- */
-function resolveModelChain(spec: string | undefined, registry: ModelAvailability): ModelChainResolution {
-  const entries = (spec ?? "")
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-  if (entries.length <= 1) return { primary: entries[0], fallbacks: [], unavailable: [] };
-
-  const usable: string[] = [];
-  const unavailable: string[] = [];
-  for (const entry of entries) {
-    const slash = entry.indexOf("/");
-    const model = slash > 0 ? registry.find(entry.slice(0, slash), entry.slice(slash + 1)) : undefined;
-    if (model && registry.hasConfiguredAuth(model)) usable.push(entry);
-    else unavailable.push(entry);
-  }
-  return { primary: usable[0], fallbacks: usable.slice(1), unavailable };
-}
-
 function formatElapsed(seconds: number): string {
   if (seconds < 60) return `${seconds}s`;
   const m = Math.floor(seconds / 60);
@@ -525,7 +487,6 @@ interface SubagentResult {
   task: string;
   summary: string;
   sessionFile?: string;
-  claudeSessionId?: string;
   exitCode: number;
   elapsed: number;
   error?: string;
@@ -554,8 +515,6 @@ interface RunningSubagent {
     error?: string;
   };
   abortController?: AbortController;
-  cli?: string;
-  sentinelFile?: string;
   statusState: SubagentStatusState;
   /**
    * When true, status transitions (stalled/recovered) do not wake the parent
@@ -616,11 +575,7 @@ function renderSubagentWidgetLines(
     const agentTag = agent.agent ? ` (${agent.agent})` : "";
     const left = ` ${elapsed}  ${agent.name}${agentTag} `;
     const snapshot = classifyStatus(agent.statusState, Date.now());
-    const right = statusConfig.enabled
-      ? formatWidgetRightLabel(snapshot)
-      : agent.cli === "claude"
-        ? " running… "
-        : " starting… ";
+    const right = statusConfig.enabled ? formatWidgetRightLabel(snapshot) : " starting… ";
 
     lines.push(borderLine(left, right, width, paint));
   }
@@ -730,8 +685,6 @@ function activityLabel(activity: SubagentActivityState): string | undefined {
 }
 
 function observeRunningSubagent(running: RunningSubagent, observedAt = Date.now()) {
-  if (running.cli === "claude") return;
-
   const activityFile = running.activityFile;
   const read: ActivityReadResult = activityFile
     ? readSubagentActivityFile(activityFile, running.id)
@@ -818,17 +771,6 @@ function handleSubagentInterrupt(
   }
 
   const running = resolved.running;
-  if (running.cli === "claude") {
-    return {
-      content: [{
-        type: "text" as const,
-        text:
-          "Turn-only Escape interrupt is currently supported only for Pi-backed subagents. Claude-backed semantics have not been verified yet.",
-      }],
-      details: { error: "claude interrupt unsupported", id: running.id, name: running.name },
-    };
-  }
-
   const now = Date.now();
   observeRunningSubagent(running, now);
 
@@ -964,7 +906,7 @@ function subagentSessionLabel(name: string): string {
 async function launchSubagent(
   params: typeof SubagentParams.static,
   ctx: { sessionManager: { getSessionFile(): string | null; getSessionId(): string; getSessionDir(): string }; cwd: string },
-  options?: { surface?: string; modelFallbacks?: string[] },
+  options?: { surface?: string; modelFallbacks?: string[]; thinking?: ThinkingLevel },
 ): Promise<RunningSubagent> {
   const startTime = Date.now();
   const id = Math.random().toString(16).slice(2, 10);
@@ -973,7 +915,6 @@ async function launchSubagent(
   const effectiveModel = params.model ?? agentDefs?.model;
   const effectiveTools = params.tools ?? agentDefs?.tools;
   const effectiveSkills = params.skills ?? agentDefs?.skills;
-  const effectiveThinking = agentDefs?.thinking;
   const effectiveInteractive = resolveEffectiveInteractive(params, agentDefs);
 
   const sessionFile = ctx.sessionManager.getSessionFile();
@@ -1037,79 +978,6 @@ async function launchSubagent(
   const fullTask = inheritsConversationContext
     ? params.task
     : `${roleBlock}\n\n${modeHint}\n\n${params.task}\n\n${summaryInstruction}`;
-  // ── Claude Code CLI path ──
-  if (agentDefs?.cli === "claude") {
-    const sentinelFile = `/tmp/pi-claude-${id}-done`;
-    const pluginDir = join(SUBAGENTS_DIR, "plugin");
-
-    const cmdParts: string[] = [];
-    cmdParts.push(`PI_CLAUDE_SENTINEL=${shellEscape(sentinelFile)}`);
-    cmdParts.push("claude");
-    cmdParts.push("--dangerously-skip-permissions");
-
-    if (existsSync(pluginDir)) {
-      cmdParts.push("--plugin-dir", shellEscape(pluginDir));
-    }
-
-    if (effectiveModel) {
-      cmdParts.push("--model", shellEscape(effectiveModel));
-    }
-
-    const sp = params.systemPrompt ?? agentDefs.body;
-    if (sp) {
-      cmdParts.push("--append-system-prompt", shellEscape(sp));
-    }
-
-    if (params.resumeSessionId) {
-      cmdParts.push("--resume", shellEscape(params.resumeSessionId));
-    }
-
-    // Always pass the task as the prompt — even for resumed sessions,
-    // the caller's task is the follow-up instruction.
-    cmdParts.push(shellEscape(params.task));
-
-    const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
-    const command = `${cdPrefix}${cmdParts.join(" ")}; echo '__SUBAGENT_DONE_'$?'__'`;
-
-    const launchScriptName = `${(params.name || "subagent")
-      .toLowerCase()
-      .replace(/[^a-z0-9\s-]/g, "")
-      .replace(/\s+/g, "-")
-      .replace(/-+/g, "-")
-      .replace(/^-|-$/g, "") || "subagent"}-${id}.sh`;
-    const launchScriptFile = join(artifactDir, "subagent-scripts", launchScriptName);
-
-    sendLongCommand(surface, command, {
-      scriptPath: launchScriptFile,
-      scriptPreamble: [
-        `# Claude Code subagent launch script for ${params.name}`,
-        `# Generated: ${new Date().toISOString()}`,
-        `# Surface: ${surface}`,
-      ].join("\n"),
-    });
-
-    const running: RunningSubagent = {
-      id,
-      name: params.name,
-      task: params.task,
-      agent: params.agent,
-      surface,
-      startTime,
-      sessionFile: subagentSessionFile,
-      launchScriptFile,
-      cli: "claude",
-      sentinelFile,
-      interactive: effectiveInteractive,
-      statusState: createStatusState({
-        source: "claude",
-        startTimeMs: startTime,
-      }),
-    };
-
-    runningSubagents.set(id, running);
-    return running;
-  }
-
   // ── Pi CLI path ──
 
   // Build pi command
@@ -1120,10 +988,8 @@ async function launchSubagent(
   const subagentDonePath = join(SUBAGENTS_DIR, "subagent-done.ts");
   parts.push("-e", shellEscape(subagentDonePath));
 
-  if (effectiveModel) {
-    const model = effectiveThinking ? `${effectiveModel}:${effectiveThinking}` : effectiveModel;
-    parts.push("--model", shellEscape(model));
-  }
+  if (effectiveModel) parts.push("--model", shellEscape(effectiveModel));
+  if (options?.thinking) parts.push("--thinking", shellEscape(options.thinking));
 
   // Pass agent body as system prompt via file to avoid shell escaping issues
   // with multiline content. Pi's --append-system-prompt and --system-prompt
@@ -1258,27 +1124,6 @@ async function launchSubagent(
  * the summary from the session file, cleans up the surface,
  * and removes the entry from runningSubagents.
  */
-const CLAUDE_SESSIONS_DIR = join(
-  process.env.HOME ?? "/tmp",
-  ".pi", "agent", "sessions", "claude-code",
-);
-
-function copyClaudeSession(sentinelFile: string): string | null {
-  try {
-    const transcriptFile = sentinelFile + ".transcript";
-    if (!existsSync(transcriptFile)) return null;
-    const transcriptPath = readFileSync(transcriptFile, "utf-8").trim();
-    if (!transcriptPath || !existsSync(transcriptPath)) return null;
-    mkdirSync(CLAUDE_SESSIONS_DIR, { recursive: true });
-    const filename = transcriptPath.split("/").pop() ?? `claude-${Date.now()}.jsonl`;
-    const dest = join(CLAUDE_SESSIONS_DIR, filename);
-    copyFileSync(transcriptPath, dest);
-    return filename;
-  } catch {
-    return null;
-  }
-}
-
 async function watchSubagent(
   running: RunningSubagent,
   signal: AbortSignal,
@@ -1292,49 +1137,12 @@ async function watchSubagent(
     const result = await pollForExit(surface, AbortSignal.any([signal, moduleSignal]), {
       interval: 1000,
       sessionFile,
-      sentinelFile: running.sentinelFile,
       onTick() {
         observeRunningSubagent(running);
       },
     });
 
     const elapsed = Math.floor((Date.now() - startTime) / 1000);
-
-    if (running.cli === "claude") {
-      // Claude Code result extraction
-      let summary = "";
-
-      if (running.sentinelFile) {
-        try {
-          summary = readFileSync(running.sentinelFile, "utf-8").trim();
-        } catch {}
-      }
-
-      if (!summary) {
-        summary = readScreen(surface, 200)
-          .replace(/__SUBAGENT_DONE_\d+__/, "")
-          .trimEnd();
-      }
-
-      if (!summary) {
-        summary = result.exitCode !== 0
-          ? `Claude Code exited with code ${result.exitCode}`
-          : "Claude Code exited without output";
-      }
-
-      // Copy Claude session transcript
-      let sessionId: string | null = null;
-      if (running.sentinelFile) {
-        sessionId = copyClaudeSession(running.sentinelFile);
-        try { unlinkSync(running.sentinelFile); } catch {}
-        try { unlinkSync(running.sentinelFile + ".transcript"); } catch {}
-      }
-
-      closeSurface(surface);
-      runningSubagents.delete(running.id);
-
-      return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
-    }
 
     // Pi subagent result extraction
     let summary: string;
@@ -1452,13 +1260,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "DO NOT write polling loops, sleep/wait commands, tail/watch scripts, or repeatedly read session/log files to detect completion. DO NOT call subagents_list or any other tool to 'check' status. All of that is wasted work — the harness handles delivery for you. " +
         "DO NOT fabricate, assume, or summarize results after calling this tool. " +
         "After spawning, either end your turn immediately, or work on other independent tasks (including spawning more subagents in parallel). The harness will wake you with the result when it is ready.",
-      promptSnippet:
-        "Spawn a sub-agent in a dedicated terminal multiplexer pane. " +
-        "This is a fire-and-forget async tool: the call returns immediately with only an acknowledgement. " +
-        "When the sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up and starts a new turn — you do not need to do anything to receive it. " +
-        "DO NOT write polling loops, sleep/wait commands, tail/watch scripts, or repeatedly read session/log files to detect completion. DO NOT call subagents_list or any other tool to 'check' status. All of that is wasted work — the harness handles delivery for you. " +
-        "DO NOT fabricate, assume, or summarize results after calling this tool. " +
-        "After spawning, either end your turn immediately, or work on other independent tasks (including spawning more subagents in parallel). The harness will wake you with the result when it is ready.",
+      promptSnippet: "Spawn a one-shot sub-agent; its result arrives automatically, so do not poll.",
       parameters: SubagentParams,
 
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -1493,28 +1295,31 @@ export default function subagentsExtension(pi: ExtensionAPI) {
           };
         }
 
-        // Resolve a model fallback chain before creating a pane, so an unusable
-        // chain is reported to the caller instead of silently picking a model.
-        let launchParams = params;
-        let modelFallbacks: string[] = [];
+        // Resolve models before creating a pane, so a wrong name or an unusable
+        // chain is reported to the caller instead of failing inside the child.
         const spawnAgentDefs = params.agent ? loadAgentDefaults(params.agent) : null;
-        if (spawnAgentDefs?.cli !== "claude") {
-          const chain = resolveModelChain(params.model ?? spawnAgentDefs?.model, ctx.modelRegistry);
-          if (!chain.primary && chain.unavailable.length > 0) {
-            const message =
-              `None of the configured subagent models is usable (unknown or no credentials): ` +
-              `${chain.unavailable.join(", ")}. Ask the user which model to use; do not pick a model yourself.`;
-            return {
-              content: [{ type: "text", text: message }],
-              details: { error: "no usable model", unavailable: chain.unavailable },
-            };
-          }
-          if (chain.primary) launchParams = { ...params, model: chain.primary };
-          modelFallbacks = chain.fallbacks;
+        const choice = resolveModelChoice(
+          {
+            requested: params.model,
+            agentModel: spawnAgentDefs?.model,
+            thinking: params.thinking,
+            agentThinking: spawnAgentDefs?.thinking,
+          },
+          ctx.modelRegistry,
+        );
+        if (!choice.ok) {
+          return {
+            content: [{ type: "text", text: choice.error }],
+            details: { error: "model resolution failed" },
+          };
         }
+        const launchParams = { ...params, model: choice.primary };
 
         // Launch the subagent (creates pane, sends command)
-        const running = await launchSubagent(launchParams, ctx, { modelFallbacks });
+        const running = await launchSubagent(launchParams, ctx, {
+          modelFallbacks: choice.fallbacks,
+          thinking: choice.thinking,
+        });
 
         // Create a separate AbortController for the watcher
         // (the tool's signal completes when we return)
@@ -1565,7 +1370,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
                   elapsed: result.elapsed,
                   sessionFile: result.sessionFile,
                   ...(result.errorMessage ? { errorMessage: result.errorMessage } : {}),
-                  ...(result.claudeSessionId ? { claudeSessionId: result.claudeSessionId } : {}),
                 },
               },
               { triggerTurn: true, deliverAs: "steer" },
@@ -1590,7 +1394,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
             {
               type: "text",
               text:
-                `Sub-agent "${params.name}" launched and is now running in the background. ` +
+                `Sub-agent "${params.name}" launched and is now running in the background (model: ${choice.summary}). ` +
                 `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
                 `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
                 `Until then, move on to other work or tell the user you're waiting.`,
@@ -1670,13 +1474,10 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       name: "subagent_interrupt",
       label: "Interrupt Subagent",
       description:
-        "Send Escape to the active turn of a currently running Pi-backed subagent. " +
+        "Send Escape to the active turn of a currently running subagent. " +
         "The child pane, session, watcher, and running entry remain alive; this returns only a local acknowledgement " +
         "and does not emit a subagent_result solely because of this request.",
-      promptSnippet:
-        "Send Escape to the active turn of a currently running Pi-backed subagent. " +
-        "The child pane, session, watcher, and running entry remain alive; this returns only a local acknowledgement " +
-        "and does not emit a subagent_result solely because of this request.",
+      promptSnippet: "Interrupt the current turn of a running sub-agent.",
       parameters: Type.Object({
         id: Type.Optional(Type.String({ description: "Exact running subagent id" })),
         name: Type.Optional(Type.String({ description: "Exact running subagent display name" })),
@@ -1725,10 +1526,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "List all available subagent definitions. " +
         "Scans project-local .pi/agents/ and global ~/.pi/agent/agents/. " +
         "Project-local agents override global ones with the same name.",
-      promptSnippet:
-        "List all available subagent definitions. " +
-        "Scans project-local .pi/agents/ and global ~/.pi/agent/agents/. " +
-        "Project-local agents override global ones with the same name.",
+      promptSnippet: "List available sub-agent definitions.",
       parameters: Type.Object({}),
 
       async execute() {
@@ -1784,13 +1582,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
         "DO NOT write polling loops, sleep/wait commands, tail/watch scripts, or repeatedly read session/log files to detect completion. DO NOT poll for status. All of that is wasted work — the harness handles delivery for you. " +
         "DO NOT fabricate or assume results. After resuming, either end your turn or work on other independent tasks; the harness will wake you when the result is ready. " +
         "Use when a sub-agent was cancelled or needs follow-up work.",
-      promptSnippet:
-        "Resume a previous sub-agent session in a new multiplexer pane. " +
-        "This is a fire-and-forget async tool: the call returns immediately with only an acknowledgement. " +
-        "When the resumed sub-agent finishes, the harness AUTOMATICALLY delivers its result as a steer message that wakes you up and starts a new turn — you do not need to do anything to receive it. " +
-        "DO NOT write polling loops, sleep/wait commands, tail/watch scripts, or repeatedly read session/log files to detect completion. DO NOT poll for status. All of that is wasted work — the harness handles delivery for you. " +
-        "DO NOT fabricate or assume results. After resuming, either end your turn or work on other independent tasks; the harness will wake you when the result is ready. " +
-        "Use when a sub-agent was cancelled or needs follow-up work.",
+      promptSnippet: "Resume a previous sub-agent session; its result arrives automatically.",
       parameters: Type.Object({
         sessionPath: Type.String({ description: "Path to the session .jsonl file to resume" }),
         name: Type.Optional(
@@ -2251,7 +2043,6 @@ export default function subagentsExtension(pi: ExtensionAPI) {
   if (!process.env.PI_TEAM_MEMBER_ID) {
     registerTeamLead(pi, {
       loadAgentDefaults,
-      resolveModelChain,
       getArtifactDir,
       getShellReadyDelayMs,
     });
