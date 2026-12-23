@@ -7,6 +7,7 @@ import { Type } from "typebox";
 import { buildFollowUpBlock, composeMessage, registerContextBlock } from "../shared/blocks.ts";
 import { deliverUserMessage, type SessionBinding } from "../shared/send.ts";
 import { addTurnConsumer, findTurn, isLatestTurn, newId, renderTurnReply, type Turn, turnState } from "../shared/turns.ts";
+import { isAudioFile } from "./audio.ts";
 import { CdpConnection } from "./cdp.ts";
 import { buildVideoBlock, foldVideoBlocks, formatTime, parseTime, parseVideoBlock, stripVideoBlocks, type VideoRef } from "./context.ts";
 import { looksLikeVideoPage, normalizeVideoUrl, videoIdentity } from "./sites.ts";
@@ -15,7 +16,7 @@ import { type Cue, findSubtitleFiles, isSubtitleFile } from "./subtitles.ts";
 import { ownedElsewhere, type TabHost, TabOwnedError, VideoTab } from "./tab.ts";
 
 const FILE_PICKER_SYMBOL = Symbol.for("pi.file-picker.v1");
-/** Session entry (never sent to the model) holding the tabs bound to the session and its subtitle choices. */
+/** Session entry (never sent to the model) holding the tabs bound to the session and its subtitle and audio choices. */
 const STATE_ENTRY = "pi-webview-video";
 const FRAMES_DIR = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "pi-webview", "frames");
 const FRAME_MAX_AGE_MS = 30 * 24 * 3600 * 1000;
@@ -27,7 +28,7 @@ interface FilePickerService {
   readonly version: number;
   pick(
     ui: ExtensionContext["ui"],
-    options: { cwd: string; title?: string; accept?: (absolutePath: string) => boolean },
+    options: { cwd: string; title?: string; selectDirectories?: boolean; accept?: (absolutePath: string) => boolean },
   ): Promise<{ path: string; isDirectory: boolean } | undefined>;
 }
 
@@ -45,6 +46,7 @@ interface SessionVideoState {
   tabs: SavedTab[];
   /** Video key → subtitle path chosen in this session; "" means none. */
   subtitles: Record<string, string>;
+  audioTracks: Record<string, string>;
 }
 
 /** The last state entry on the active branch; entries are written by this extension but read defensively. */
@@ -55,8 +57,9 @@ function readSessionState(ctx: ExtensionContext): SessionVideoState {
   const tabs = Array.isArray(d.tabs)
     ? d.tabs.filter((t): t is SavedTab => !!t && typeof t === "object" && typeof (t as SavedTab).targetId === "string" && typeof (t as SavedTab).url === "string")
     : [];
-  const subs = d.subtitles && typeof d.subtitles === "object" ? d.subtitles : {};
-  return { tabs, subtitles: Object.fromEntries(Object.entries(subs).filter((e): e is [string, string] => typeof e[1] === "string")) };
+  const paths = (value: unknown) =>
+    Object.fromEntries(Object.entries(value && typeof value === "object" ? value : {}).filter((e): e is [string, string] => typeof e[1] === "string"));
+  return { tabs, subtitles: paths(d.subtitles), audioTracks: paths(d.audioTracks) };
 }
 
 /** Validate one panel ask; the page is untrusted input. */
@@ -96,8 +99,9 @@ export function registerVideo(pi: ExtensionAPI): void {
 
   // ---------- per-session state ----------
   // Tabs belong to one pi session. Leaving the session (/new, /resume, /reload, quit) removes the panels;
-  // starting it again attaches them again. Subtitle choices are kept with the session, like the Q&A.
+  // starting it again attaches them again. Subtitle and audio choices stay with the session.
   let subtitles: Record<string, string> = {};
+  let audioTracks: Record<string, string> = {};
   let stateDirty = false;
   let lastSaved = "";
 
@@ -108,7 +112,7 @@ export function registerVideo(pi: ExtensionAPI): void {
     stateDirty = true;
     if (!binding || (!force && !binding.ctx.isIdle())) return;
     stateDirty = false;
-    const state: SessionVideoState = { tabs: savedTabs(), subtitles };
+    const state: SessionVideoState = { tabs: savedTabs(), subtitles, audioTracks };
     const json = JSON.stringify(state);
     if (json === lastSaved) return;
     lastSaved = json;
@@ -118,6 +122,7 @@ export function registerVideo(pi: ExtensionAPI): void {
   function loadState(ctx: ExtensionContext): SessionVideoState {
     const state = readSessionState(ctx);
     subtitles = state.subtitles;
+    audioTracks = state.audioTracks;
     stateDirty = false;
     lastSaved = JSON.stringify(state);
     return state;
@@ -201,6 +206,11 @@ export function registerVideo(pi: ExtensionAPI): void {
     subtitleFor: (key) => subtitles[key],
     rememberSubtitle(key, path) {
       subtitles = { ...subtitles, [key]: path ?? "" };
+      saveState();
+    },
+    audioFor: (key) => audioTracks[key],
+    rememberAudio(key, path) {
+      audioTracks = { ...audioTracks, [key]: path ?? "" };
       saveState();
     },
     cwd: () => cwd,
@@ -379,6 +389,21 @@ export function registerVideo(pi: ExtensionAPI): void {
     return choice ?? undefined;
   }
 
+  async function pickAudio(ctx: ExtensionContext): Promise<string | undefined> {
+    const picker = getFilePicker();
+    if (ctx.mode === "tui" && picker) {
+      const picked = await picker.pick(ctx.ui, { cwd: ctx.cwd, title: "Audio file", selectDirectories: false, accept: isAudioFile });
+      return picked?.path;
+    }
+    return ctx.ui.input("Local audio file path");
+  }
+
+  async function changeAudio(tab: VideoTab, input: string): Promise<string> {
+    const path = input === "off" ? undefined : resolve(cwd, input.replace(/^~(?=\/)/, homedir()));
+    await tab.setAudio(path, true);
+    return path ? `Selected custom audio: ${path}` : "Restored original audio for this video";
+  }
+
   async function chooseTab(ctx: ExtensionContext): Promise<VideoTab | undefined> {
     const c = await connection();
     const pages = (await pageTargets()).filter((t) => looksLikeVideoPage(t.url) || tabs.has(t.targetId));
@@ -410,7 +435,7 @@ export function registerVideo(pi: ExtensionAPI): void {
 
   pi.registerCommand("watch", {
     description:
-      "Study a browser video with a pi subtitle panel. Usage: /watch [url] | /watch sub [file|off] | /watch auto on|off. Close tabs with /watch-close, disconnect with /watch-stop.",
+      "Study a browser video with a pi subtitle panel. Usage: /watch [url] | /watch sub [file|off] | /watch audio [file|off] | /watch auto on|off. Close tabs with /watch-close, disconnect with /watch-stop.",
     handler: async (args, ctx) => {
       try {
         const [sub = "", ...rest] = args.trim().split(/\s+/).filter(Boolean);
@@ -421,6 +446,15 @@ export function registerVideo(pi: ExtensionAPI): void {
           const settings = store.updateSettings({ autoContext: on });
           for (const tab of tabs.values()) tab.push({ type: "settings", settings });
           return ctx.ui.notify(`Terminal messages ${on ? "carry" : "no longer carry"} the video position`, "info");
+        }
+        if (sub === "audio") {
+          const tab = activeTab();
+          if (tab?.meta?.site !== "youtube") throw new Error("Attach a YouTube video first: /watch [url]");
+          const key = tab.meta.key;
+          const input = restText || (await pickAudio(ctx))?.trim();
+          if (!input) return;
+          if (tab.meta?.key !== key) throw new Error("The video changed while choosing audio; try again");
+          return ctx.ui.notify(await changeAudio(tab, input), "info");
         }
         if (sub === "sub") {
           const tab = activeTab();
@@ -527,6 +561,7 @@ export function registerVideo(pi: ExtensionAPI): void {
       }
       const lines = [
         `site: ${m.site}`,
+        tab.audioName ? `custom audio: ${tab.audioName}` : "",
         m.course ? `course: ${m.course}` : "",
         m.episode ? `episode: ${m.episode}${m.total ? `/${m.total}` : ""}` : "",
         `episode-title: ${m.episodeTitle}`,
@@ -534,6 +569,21 @@ export function registerVideo(pi: ExtensionAPI): void {
         line && t <= line.end + 1 ? `current subtitle [${formatTime(line.start)}]: ${line.text.replace(/\s*\n\s*/g, " ")}` : "",
       ].filter(Boolean);
       return { content: [{ type: "text", text: lines.join("\n") }], details: { meta: m, time: t } };
+    },
+  });
+
+  pi.registerTool({
+    name: "video_audio",
+    label: "YouTube audio",
+    description: "Replace the active YouTube video's audio with a local track or restore the original sound. Use only when the user requests it.",
+    parameters: Type.Object({
+      audioPath: Type.String({ description: "Local audio file path, or 'off' to restore the original sound" }),
+    }),
+    async execute(_id, params) {
+      const tab = activeTab();
+      if (!tab?.meta) return noTab();
+      const text = await changeAudio(tab, params.audioPath.trim());
+      return { content: [{ type: "text", text }], details: { audio: tab.audioName } };
     },
   });
 

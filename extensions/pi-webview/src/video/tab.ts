@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
 import { type FSWatcher, readFileSync, watch } from "node:fs";
+import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { AUDIO_EXT_LIST, audioMimeFor, buildAudioHttpResponse } from "./audio.ts";
 import type { CdpConnection, CdpEvent } from "./cdp.ts";
-import { SITE_DOM, siteFor, toMeta, type VideoMeta } from "./sites.ts";
+import { SITE_DOM, siteFor, toMeta, videoIdentity, type VideoMeta } from "./sites.ts";
 import { DEFAULT_SETTINGS, SETTING_LIMITS, type VideoSettings, type VideoStore } from "./store.ts";
 import { type Cue, findSubtitleFiles, loadSubtitles, matchSubtitleFile } from "./subtitles.ts";
 
@@ -11,6 +14,7 @@ import { type Cue, findSubtitleFiles, loadSubtitles, matchSubtitleFile } from ".
 // name, so a shared name would let one pi process receive the questions asked in another's panel.
 const WORLD = `pi-webview-video-${process.pid}`;
 const BINDING = "__piVideo";
+const AUDIO_PREFIX = "/__pi_webview_audio__/";
 const INJECT_DIR = join(dirname(fileURLToPath(import.meta.url)), "inject");
 /** Set on <html> by the panel: the pi session that owns the tab ("<pid>:<session id>"). */
 const OWNER_ATTR = "data-pi-video-owner";
@@ -73,6 +77,8 @@ export interface TabHost {
   /** The subtitle chosen for a video in this session: a path, "" for none, undefined if never chosen. */
   subtitleFor(key: string): string | undefined;
   rememberSubtitle(key: string, path: string | undefined): void;
+  audioFor(key: string): string | undefined;
+  rememberAudio(key: string, path: string | undefined): void;
   cwd(): string;
   busy(): boolean;
   threadsFor(key: string): Promise<unknown[]>;
@@ -102,6 +108,9 @@ export class VideoTab {
   meta?: VideoMeta;
   state: PlaybackState = { t: 0, paused: true, duration: 0, rate: 1, at: 0 };
   subtitle?: { path: string; cues: Cue[] };
+  private audio?: { path: string; mime: string; url: string };
+  private audioRevision = 0;
+  private audioFetch?: Promise<void>;
   lastActive = Date.now();
   private worldCtx?: number;
   private files: string[] = [];
@@ -165,6 +174,9 @@ export class VideoTab {
   private onEvent(e: CdpEvent): void {
     const p = e.params;
     switch (e.method) {
+      case "Fetch.requestPaused":
+        void this.serveAudio(p);
+        return;
       case "Runtime.bindingCalled":
         if (p.name !== BINDING) return;
         this.worldCtx = p.executionContextId;
@@ -181,12 +193,16 @@ export class VideoTab {
         this.worldCtx = undefined;
         return;
       case "Page.frameNavigated":
-        if (p.frame?.id === this.targetId && !p.frame.parentId) this.url = p.frame.url;
+        if (p.frame?.id === this.targetId && !p.frame.parentId) {
+          this.url = p.frame.url;
+          this.clearAudio();
+        }
         return;
       case "Page.navigatedWithinDocument":
         // In-app navigation (next video, another part): the page fills in its data a little later.
         if (p.frameId === this.targetId) {
           this.url = p.url;
+          if (!this.matchesYouTubeVideo()) this.clearAudio();
           this.scheduleMeta();
         }
         return;
@@ -226,6 +242,12 @@ export class VideoTab {
         this.host.settingsChanged(this, settings);
         return;
       }
+      case "audioError":
+        if (this.meta && this.audio && msg.url === this.audio.url) {
+          this.host.rememberAudio(this.meta.key, undefined);
+          this.clearAudio();
+        }
+        return;
       case "subtitle": {
         const rel = typeof msg.path === "string" ? msg.path : "";
         // Only files this panel was offered can be chosen; the page never names arbitrary paths.
@@ -251,17 +273,24 @@ export class VideoTab {
 
   /** Read course, episode and title from the page's own data. */
   async refreshMeta(force = false): Promise<void> {
-    const adapter = siteFor(this.url);
+    const url = this.url;
+    const adapter = siteFor(url);
     let meta: VideoMeta | undefined;
     if (adapter) {
       const r = await this.send<{ result?: { value?: unknown }; exceptionDetails?: unknown }>("Runtime.evaluate", {
         expression: adapter.metaExpression,
         returnByValue: true,
       }).catch(() => undefined);
-      if (r && !r.exceptionDetails) meta = toMeta(adapter, r.result?.value, this.url);
+      if (this.disposed || this.url !== url) return;
+      if (r && !r.exceptionDetails) meta = toMeta(adapter, r.result?.value, url);
     }
     const changed = meta?.key !== this.meta?.key;
     this.meta = meta;
+    if (changed) this.clearAudio();
+    const savedAudio = meta?.site === "youtube" && this.host.audioFor(meta.key);
+    if (savedAudio && !this.audioFetch && this.matchesYouTubeVideo()) {
+      await this.setAudio(savedAudio, false).catch((e) => this.push({ type: "toast", text: `Cannot restore audio: ${e.message}` }));
+    }
     if (!changed && !force) return this.push({ type: "meta", meta: this.metaPayload() });
     if (changed) {
       await this.scanFiles();
@@ -271,6 +300,78 @@ export class VideoTab {
       this.push({ type: "meta", meta: this.metaPayload() });
       this.pushCues();
       await this.pushThreads();
+    }
+  }
+
+  // During YouTube in-page navigation the player can still report the previous video's id.
+  private matchesYouTubeVideo(): boolean {
+    return this.meta?.site === "youtube" && /^https?:/.test(this.url) && videoIdentity(this.url) === `yt:${this.meta.id}`;
+  }
+
+  get audioName(): string | undefined {
+    return this.audio && basename(this.audio.path);
+  }
+
+  private audioPayload() {
+    return this.audio ? { name: this.audioName, url: this.audio.url } : null;
+  }
+
+  private clearAudio(): void {
+    ++this.audioRevision;
+    if (this.audio) {
+      this.audio = undefined;
+      this.push({ type: "audio", audio: null });
+    }
+    if (this.audioFetch) {
+      this.audioFetch = undefined;
+      void this.send("Fetch.disable", {}, 2000).catch(() => undefined);
+    }
+  }
+
+  async setAudio(path: string | undefined, remember: boolean): Promise<void> {
+    if (this.disposed || !this.meta || !this.matchesYouTubeVideo()) throw new Error("Attach a YouTube video first: /watch [url]");
+    const key = this.meta.key;
+    if (!path) {
+      this.clearAudio();
+    } else {
+      const mime = audioMimeFor(path);
+      if (!mime) throw new Error(`Pick an audio file (${AUDIO_EXT_LIST})`);
+      const revision = ++this.audioRevision;
+      const file = await stat(path);
+      if (!file.isFile() || !file.size) throw new Error("Select a non-empty audio file");
+      if (revision !== this.audioRevision || this.disposed) throw new Error("Video or audio selection changed");
+      const origin = new URL(this.url).origin;
+      const url = `${origin}${AUDIO_PREFIX}${randomUUID()}${extname(path).toLowerCase()}`;
+      // Concurrent selections share one interception session; only the last selection may publish a URL.
+      const enabled = this.audioFetch ??= this.send<void>("Fetch.enable", {
+        patterns: [{ urlPattern: `${origin}${AUDIO_PREFIX}*`, resourceType: "Media", requestStage: "Request" }],
+      });
+      try {
+        await enabled;
+      } catch (e) {
+        if (this.audioFetch === enabled) this.clearAudio();
+        throw e;
+      }
+      if (revision !== this.audioRevision || this.disposed) throw new Error("Video or audio selection changed");
+      this.audio = { path, mime, url };
+      this.push({ type: "audio", audio: this.audioPayload() });
+    }
+    if (remember) this.host.rememberAudio(key, path);
+  }
+
+  // Only the active track's opaque URL can read the selected file. Never accept a path from the page.
+  private async serveAudio({ requestId, request, frameId }: CdpEvent["params"]): Promise<void> {
+    const audio = this.audio;
+    try {
+      if (!audio || request.url !== audio.url || frameId !== this.targetId || !this.matchesYouTubeVideo()) {
+        await this.send("Fetch.failRequest", { requestId, errorReason: "Aborted" });
+        return;
+      }
+      const response = await buildAudioHttpResponse(audio.path, audio.mime, request.method, request.headers);
+      if (this.audio !== audio) throw new Error("Track changed");
+      await this.send("Fetch.fulfillRequest", { requestId, ...response });
+    } catch {
+      await this.send("Fetch.failRequest", { requestId, errorReason: "Failed" }).catch(() => undefined);
     }
   }
 
@@ -357,6 +458,7 @@ export class VideoTab {
       filesRoot: basename(this.host.cwd()),
       threads: this.meta ? await this.host.threadsFor(this.meta.key) : [],
       busy: this.host.busy(),
+      audio: this.audioPayload(),
     });
   }
 
@@ -411,6 +513,7 @@ export class VideoTab {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.audio = undefined;
     this.off?.();
     this.watcher?.close();
     clearTimeout(this.reloadTimer);
@@ -422,6 +525,7 @@ export class VideoTab {
     if (this.worldCtx !== undefined) {
       await this.send("Runtime.evaluate", { contextId: this.worldCtx, expression: "window.__piVideoPanel?.destroy()" }, 2000).catch(() => undefined);
     }
+    this.clearAudio();
     this.dispose();
     await this.conn.send("Target.detachFromTarget", { sessionId: this.sessionId }, undefined, 2000).catch(() => undefined);
   }

@@ -245,12 +245,109 @@
     updateCurrent();
   };
 
+  // The video remains the playback clock; an off-DOM audio element supplies the replacement sound.
+  const AUDIO_EVENTS = ["play", "playing", "pause", "ended", "seeking", "seeked", "waiting", "stalled", "emptied", "ratechange", "volumechange", "timeupdate"];
+  let audio = null;
+  let previousMute = null;
+  let lastAudioSeek = 0;
+  let warnedAutoplay = false;
+
+  function unbindAudio() {
+    if (!audio) return;
+    audio.pause();
+    if (video) {
+      for (const type of AUDIO_EVENTS) video.removeEventListener(type, onAudioEvent);
+      if (previousMute !== null) video.muted = previousMute;
+    }
+    previousMute = null;
+  }
+
+  function bindAudio() {
+    if (!video || !audio) return;
+    for (const type of AUDIO_EVENTS) video.addEventListener(type, onAudioEvent);
+    syncAudio(true);
+  }
+
+  function syncAudio(force) {
+    const a = audio;
+    const v = video;
+    if (!a || !v || a.readyState < 1) return;
+    if (previousMute === null) previousMute = v.muted;
+    if (!v.muted) v.muted = true;
+    if (v.seeking || inAd() || v.ended || v.currentTime >= a.duration) {
+      a.pause();
+      return;
+    }
+    if (a.playbackRate !== v.playbackRate) a.playbackRate = v.playbackRate;
+    a.volume = v.volume;
+    const now = Date.now();
+    if (force || (Math.abs(a.currentTime - v.currentTime) > 0.25 && now - lastAudioSeek >= 500)) {
+      lastAudioSeek = now;
+      a.currentTime = v.currentTime;
+    }
+    if (v.paused || v.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+      a.pause();
+    } else if (a.paused) {
+      a.play().catch((err) => {
+        if (audio === a && err.name === "NotAllowedError" && !warnedAutoplay) {
+          warnedAutoplay = true;
+          toast("Click the video once to start the custom audio track");
+        }
+      });
+    }
+  }
+
+  function onAudioEvent(e) {
+    switch (e.type) {
+      case "pause":
+      case "ended":
+      case "seeking":
+      case "waiting":
+      case "stalled":
+      case "emptied":
+        audio?.pause();
+        return;
+      default:
+        syncAudio(e.type === "seeked" || e.type === "playing");
+    }
+  }
+
+  function applyAudio(track) {
+    if (audio && audio.src === track?.url) return;
+    unbindAudio();
+    if (audio) {
+      audio.onloadedmetadata = audio.oncanplay = audio.onerror = null;
+      audio.removeAttribute("src");
+      audio.load();
+      audio = null;
+    }
+    if (!track?.url) return;
+    const a = new Audio();
+    audio = a;
+    lastAudioSeek = 0;
+    warnedAutoplay = false;
+    a.preload = "auto";
+    a.preservesPitch = true;
+    a.onloadedmetadata = () => syncAudio(true);
+    a.oncanplay = () => syncAudio(false);
+    a.onerror = () => {
+      if (audio !== a) return;
+      applyAudio(null);
+      send({ type: "audioError", url: track.url });
+      toast(`Failed to load audio: ${track.name}`);
+    };
+    a.src = track.url;
+    bindAudio();
+  }
+
   function attachVideo() {
     const v = findVideo();
     if (v === video) return;
     if (video) for (const t of VIDEO_EVENTS) video.removeEventListener(t, onVideoEvent);
+    unbindAudio();
     video = v;
     if (video) for (const t of VIDEO_EVENTS) video.addEventListener(t, onVideoEvent);
+    bindAudio();
     report(true);
     updateCurrent();
   }
@@ -1925,6 +2022,7 @@
         files = msg.files || [];
         filesRoot = msg.filesRoot || "";
         subtitle = msg.subtitle || null;
+        applyAudio(msg.audio);
         cues = msg.cues || [];
         threads = new Map((msg.threads || []).map((t) => [t.id, t]));
         focusIds = [];
@@ -1942,6 +2040,9 @@
         meta = msg.meta;
         renderMeta();
         if (sheet === "settings") renderSheet();
+        break;
+      case "audio":
+        applyAudio(msg.audio);
         break;
       case "cues":
         subtitle = msg.subtitle || null;
@@ -2000,6 +2101,7 @@
     document.removeEventListener("pointerout", onPointerOut, true);
     document.removeEventListener("fullscreenchange", onFullscreen);
     window.removeEventListener("resize", onResize);
+    applyAudio(null);
     if (video) for (const t of VIDEO_EVENTS) video.removeEventListener(t, onVideoEvent);
     for (const s of docStyles) s.remove();
     host.remove();
