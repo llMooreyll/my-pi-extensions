@@ -19,8 +19,8 @@ export interface ImageBlock {
 export interface SessionTurn {
 	/** 1-based position among all user prompts on the current branch, compacted ones included. */
 	number: number;
-	/** Session entry ID of the user prompt; undefined for a turn whose prompt was compacted away. */
-	entryId: string | undefined;
+	entryId: string;
+	visibility: "visible" | "partial" | "compacted";
 	prompt: string;
 	/** Whether the prompt has text, which is what Pi needs to render a user message in the transcript. */
 	hasPromptText: boolean;
@@ -37,8 +37,13 @@ export interface SessionTurn {
 
 export interface SessionOutline {
 	turns: SessionTurn[];
-	/** User prompts on the branch that compaction removed from the visible context. */
+	/** Only turns with a prompt Pi can render and scroll to. */
+	visibleTurns: SessionTurn[];
 	compactedTurns: number;
+}
+
+export function canJump(turn: SessionTurn): boolean {
+	return turn.visibility === "visible" && turn.hasPromptText;
 }
 
 /** Structural view of the message shapes this module reads; Pi's union is wider. */
@@ -87,34 +92,21 @@ export function displayPrompt(text: string): string {
 	return `/skill:${match[1]}${match[2] ? ` ${match[2].trim()}` : ""}`;
 }
 
-/**
- * Builds turns from the same entries Pi renders in the transcript
- * (`buildContextEntries()`), so turn order matches the on-screen user messages.
- */
-export function buildOutline(sessionManager: ReadonlySessionManager): SessionOutline {
-	const totalPrompts = sessionManager.getBranch().filter((entry) => messageOf(entry)?.role === "user").length;
-	const turns: SessionTurn[] = [];
+/** Group the original branch, not the compacted transcript: a cut can split a turn. */
+export function buildOutline(sessionManager: ReadonlySessionManager, previous?: SessionOutline): SessionOutline {
+	const branch = sessionManager.getBranch();
+	const retained = new Set(sessionManager.buildContextEntries().map((entry) => entry.id));
+	// A shared prompt has the same immutable ancestors. Only its own turn may still grow.
+	const lastPrompt = previous?.turns.at(-1)?.entryId;
+	const start = lastPrompt ? branch.findIndex((entry) => entry.id === lastPrompt) : -1;
+	const turns = previous && start >= 0 ? previous.turns.slice(0, -1) : [];
 	const toolSteps = new Map<string, TurnStep>();
-	let current: SessionTurn | undefined;
-	let compacted = false;
+	let turn: SessionTurn | undefined;
 
-	const ensureTurn = (): SessionTurn => {
-		if (!current) {
-			// Compaction can keep entries from the middle of a turn whose prompt is gone.
-			current = createTurn(undefined, "", undefined);
-			turns.push(current);
-		}
-		return current;
-	};
-
-	for (const entry of sessionManager.buildContextEntries()) {
-		if (entry.type === "compaction") {
-			compacted = true;
-			continue;
-		}
+	for (let i = Math.max(0, start); i < branch.length; i++) {
+		const entry = branch[i]!;
 		if (entry.type === "custom_message") {
-			if (!entry.display) continue;
-			const turn = ensureTurn();
+			if (!turn || !entry.display) continue;
 			turn.steps.push({ kind: "notice", label: entry.customType });
 			turn.entries.push(entry);
 			turn.imageCount += imagesOf(entry.content).length;
@@ -125,14 +117,14 @@ export function buildOutline(sessionManager: ReadonlySessionManager): SessionOut
 		if (!message || message.role === "system") continue;
 
 		if (message.role === "user") {
-			current = createTurn(entry.id, textOf(message.content), message.timestamp);
-			current.imageCount += imagesOf(message.content).length;
-			current.entries.push(entry);
-			turns.push(current);
+			turn = createTurn(turns.length + 1, entry.id, textOf(message.content), message.timestamp);
+			turn.imageCount += imagesOf(message.content).length;
+			turn.entries.push(entry);
+			turns.push(turn);
 			continue;
 		}
 
-		const turn = ensureTurn();
+		if (!turn) continue;
 		turn.entries.push(entry);
 		if (message.timestamp !== undefined) turn.endedAt = message.timestamp;
 
@@ -156,25 +148,23 @@ export function buildOutline(sessionManager: ReadonlySessionManager): SessionOut
 		}
 	}
 
-	const promptTurns = turns.filter((turn) => turn.entryId !== undefined).length;
-	const hasOrphan = turns[0] !== undefined && turns[0].entryId === undefined;
-	let number = Math.max(1, totalPrompts - promptTurns + 1);
-	for (const turn of turns) {
-		if (turn.entryId === undefined) turn.number = Math.max(0, number - 1);
-		else turn.number = number++;
-	}
-
-	return {
-		turns,
-		compactedTurns: compacted ? Math.max(0, totalPrompts - promptTurns - (hasOrphan ? 1 : 0)) : 0,
-	};
+	let compactedTurns = 0;
+	turns.forEach((item, index) => {
+		// Pi retains a suffix, so the last entry tells us whether any of the reply survived.
+		const visibility = retained.has(item.entryId) ? "visible"
+			: retained.has(item.entries.at(-1)!.id) ? "partial" : "compacted";
+		if (visibility === "compacted") compactedTurns++;
+		if (item.visibility !== visibility) turns[index] = { ...item, visibility };
+	});
+	return { turns, visibleTurns: turns.filter(canJump), compactedTurns };
 }
 
-function createTurn(entryId: string | undefined, rawPrompt: string, timestamp: number | undefined): SessionTurn {
+function createTurn(number: number, entryId: string, rawPrompt: string, timestamp: number | undefined): SessionTurn {
 	const prompt = displayPrompt(rawPrompt).trim();
 	return {
-		number: 0,
+		number,
 		entryId,
+		visibility: "visible",
 		prompt,
 		hasPromptText: rawPrompt.length > 0,
 		startedAt: timestamp,

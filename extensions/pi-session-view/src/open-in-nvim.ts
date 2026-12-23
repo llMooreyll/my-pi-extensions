@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { imagesOf, messageOf, textOf, type ImageBlock, type SessionTurn } from "./turns.js";
+import { imagesOf, type SessionTurn } from "./turns.js";
 
 const EDITOR_COMMAND = "nvim";
 const POPUP_SIZE = "90%";
@@ -16,6 +16,46 @@ const IMAGE_EXTENSIONS: Record<string, string> = {
 	"image/webp": "webp",
 };
 
+// Pi stores Responses phase metadata in TextSignatureV1. Other providers' signatures are opaque.
+function textPhase(signature?: string): "commentary" | "final_answer" | undefined {
+	if (typeof signature !== "string" || !signature.startsWith("{")) return undefined;
+	try {
+		const value = JSON.parse(signature);
+		if (value?.v !== 1 || typeof value.id !== "string") return undefined;
+		return value.phase === "commentary" || value.phase === "final_answer" ? value.phase : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function finalReply(turn: SessionTurn): string {
+	let lastReason: string | undefined;
+	// Extension wake-ups can finish several assistant steps for one user prompt.
+	for (let i = turn.entries.length - 1; i >= 0; i--) {
+		const entry = turn.entries[i]!;
+		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+		const { content, stopReason } = entry.message;
+		lastReason ??= stopReason;
+		if (stopReason !== "stop" && stopReason !== "length") continue;
+		if (content.some((block) => block.type === "toolCall")) continue;
+
+		const blocks = content
+			.filter((block) => block.type === "text")
+			.map((block) => ({ text: block.text, phase: textPhase(block.textSignature) }));
+		const tagged = blocks.some((block) => block.phase !== undefined);
+		const answer = blocks
+			.filter((block) => !tagged || block.phase === "final_answer")
+			.map((block) => block.text)
+			.join("\n");
+		if (!answer.trim()) continue;
+		return stopReason === "length" ? `${answer}\n\n_Reply truncated._` : answer;
+	}
+	if (lastReason === "aborted") return "_Reply interrupted._";
+	if (lastReason === "error") return "_Reply failed._";
+	if (lastReason === "length") return "_Reply truncated._";
+	return "_No final reply yet._";
+}
+
 /**
  * Writes one turn as Markdown next to its images, so an editor with image support
  * (snacks.image in the user's nvim) renders text, formulas, diagrams and images together.
@@ -24,16 +64,6 @@ export function writeTurnMarkdown(turn: SessionTurn, sessionId: string): string 
 	const directory = join(tmpdir(), "pi-session-view", sessionId.replace(/[^\w.-]/g, "_"));
 	mkdirSync(directory, { recursive: true });
 
-	let imageIndex = 0;
-	const saveImages = (images: ImageBlock[], caption: string): string[] =>
-		images.map((image) => {
-			imageIndex++;
-			const extension = IMAGE_EXTENSIONS[image.mimeType] ?? "png";
-			const file = join(directory, `turn-${turn.number}-${imageIndex}.${extension}`);
-			writeFileSync(file, Buffer.from(image.data, "base64"));
-			return `![${caption} ${imageIndex}](${file})`;
-		});
-
 	const lines: string[] = [`# Turn ${turn.number}`, ""];
 	const meta = [
 		turn.startedAt !== undefined ? new Date(turn.startedAt).toLocaleString() : undefined,
@@ -41,58 +71,17 @@ export function writeTurnMarkdown(turn: SessionTurn, sessionId: string): string 
 		turn.outputTokens > 0 ? `${turn.outputTokens} output tokens` : undefined,
 	].filter(Boolean);
 	if (meta.length > 0) lines.push(`> ${meta.join(" · ")}`, "");
-	if (turn.entryId === undefined) lines.push("## Response", "", "_The prompt was compacted._", "");
-
-	// Text that accompanies tool calls is running narration ("let me check…"); in the
-	// transcript it sits between tool outputs, but without them it reads as stray
-	// preamble. Keep only replies that end a step without tool calls; if the turn has
-	// none (aborted mid-run), fall back to its last text.
-	const answers = new Set(
-		turn.entries.filter((entry) => {
-			const message = messageOf(entry);
-			return message?.role === "assistant" && !hasToolCall(message.content) && textOf(message.content).trim() !== "";
-		}),
-	);
-	if (answers.size === 0) {
-		const lastText = [...turn.entries].reverse().find((entry) => {
-			const message = messageOf(entry);
-			return message?.role === "assistant" && textOf(message.content).trim() !== "";
+	lines.push("## Prompt", "", turn.prompt || "_(no text)_", "");
+	const prompt = turn.entries[0];
+	if (prompt?.type === "message" && prompt.message.role === "user") {
+		imagesOf(prompt.message.content).forEach((image, index) => {
+			const extension = IMAGE_EXTENSIONS[image.mimeType] ?? "png";
+			const file = join(directory, `turn-${turn.number}-${index + 1}.${extension}`);
+			writeFileSync(file, Buffer.from(image.data, "base64"));
+			lines.push(`![image ${index + 1}](${file})`, "");
 		});
-		if (lastText) answers.add(lastText);
 	}
-	const toolImages: string[] = [];
-
-	for (const entry of turn.entries) {
-		if (entry.type === "custom_message") {
-			const text = textOf(entry.content).trim();
-			lines.push(`> **[${entry.customType}]**`, ...(text ? ["", text] : []), "");
-			lines.push(...saveImages(imagesOf(entry.content), entry.customType), "");
-			continue;
-		}
-
-		const message = messageOf(entry);
-		if (!message) continue;
-		switch (message.role) {
-			case "user": {
-				lines.push("## Prompt", "", turn.prompt || "_(no text)_", "");
-				const images = saveImages(imagesOf(message.content), "image");
-				if (images.length > 0) lines.push(...images, "");
-				lines.push("## Response", "");
-				break;
-			}
-			case "assistant": {
-				if (answers.has(entry)) lines.push(textOf(message.content).trim(), "");
-				if (message.stopReason === "error" || message.stopReason === "aborted") {
-					lines.push(`> **${message.stopReason}**${message.errorMessage ? `: ${message.errorMessage}` : ""}`, "");
-				}
-				break;
-			}
-			case "toolResult":
-				toolImages.push(...saveImages(imagesOf(message.content), `${message.toolName ?? "tool"} result image`));
-				break;
-		}
-	}
-	if (toolImages.length > 0) lines.push("## Tool images", "", ...toolImages.flatMap((image) => [image, ""]));
+	lines.push("## Response", "", finalReply(turn));
 
 	const file = join(directory, `turn-${turn.number}.md`);
 	writeFileSync(file, `${lines.join("\n").trimEnd()}\n`, "utf8");
@@ -139,10 +128,6 @@ export async function openTurnInNvim(ctx: ExtensionContext, turn: SessionTurn): 
 		done(undefined);
 		return { render: () => [], invalidate: () => {} };
 	});
-}
-
-function hasToolCall(content: unknown): boolean {
-	return Array.isArray(content) && content.some((block) => block?.type === "toolCall");
 }
 
 function errorText(error: unknown): string {

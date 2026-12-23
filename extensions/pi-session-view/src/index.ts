@@ -21,15 +21,21 @@ export default function sessionViewExtension(pi: ExtensionAPI) {
 	let mountFailure: { root: unknown; reason: string } | undefined;
 	let syncQueued = false;
 	let outlineCache: SessionOutline | undefined;
+	let outlineLeaf: string | null = null;
 	let running = false;
 
 	const getOutline = (): SessionOutline => {
-		if (!outlineCache && activeCtx) outlineCache = buildOutline(activeCtx.sessionManager);
-		return outlineCache ?? { turns: [], compactedTurns: 0 };
+		if (!activeCtx) return { turns: [], visibleTurns: [], compactedTurns: 0 };
+		const manager = activeCtx.sessionManager;
+		const leaf = manager.getLeafId();
+		if (!outlineCache || outlineLeaf !== leaf) {
+			outlineCache = buildOutline(manager, outlineCache);
+			outlineLeaf = leaf;
+		}
+		return outlineCache;
 	};
 
-	const invalidateOutline = (): void => {
-		outlineCache = undefined;
+	const refreshOutline = (): void => {
 		controller?.refresh();
 	};
 
@@ -147,18 +153,21 @@ export default function sessionViewExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_start", () => {
 		running = true;
-		invalidateOutline();
+		refreshOutline();
 	});
 	pi.on("agent_settled", () => {
 		running = false;
-		invalidateOutline();
+		refreshOutline();
 	});
 	pi.on("message_start", (event) => {
-		if (event.message.role === "user" || event.message.role === "custom") invalidateOutline();
+		if (event.message.role === "user" || event.message.role === "custom") refreshOutline();
 	});
-	pi.on("message_end", () => invalidateOutline());
-	pi.on("session_compact", () => invalidateOutline());
-	pi.on("session_tree", () => invalidateOutline());
+	pi.on("message_end", refreshOutline);
+	pi.on("session_compact", refreshOutline);
+	pi.on("session_tree", () => {
+		outlineCache = undefined;
+		refreshOutline();
+	});
 
 	pi.registerCommand("outline", {
 		description: "Toggle the session turn rail (`/outline panel` opens the outline panel)",
@@ -185,7 +194,7 @@ export default function sessionViewExtension(pi: ExtensionAPI) {
 	pi.registerCommand("open-msg", {
 		description: "Open a turn as Markdown in nvim (`/open-msg [number|last]`)",
 		handler: async (args, ctx) => {
-			const turns = buildOutline(ctx.sessionManager).turns;
+			const turns = getOutline().turns;
 			if (turns.length === 0) {
 				ctx.ui.notify(NO_TURNS, "warning");
 				return;
@@ -205,7 +214,7 @@ export default function sessionViewExtension(pi: ExtensionAPI) {
 				const number = Number(requested.replace(/^#/, ""));
 				turn = turns.find((item) => item.number === number);
 				if (!turn) {
-					ctx.ui.notify(`No turn ${requested} (visible: #${turns[0]!.number}–#${turns.at(-1)!.number})`, "warning");
+					ctx.ui.notify(`No turn ${requested} (branch: #${turns[0]!.number}–#${turns.at(-1)!.number})`, "warning");
 					return;
 				}
 			}
@@ -216,7 +225,7 @@ export default function sessionViewExtension(pi: ExtensionAPI) {
 	pi.registerShortcut(OPEN_SHORTCUT, {
 		description: "Open the latest turn as Markdown in nvim",
 		handler: async (ctx) => {
-			const turn = buildOutline(ctx.sessionManager).turns.at(-1);
+			const turn = getOutline().turns.at(-1);
 			if (!turn) {
 				ctx.ui.notify(NO_TURNS, "warning");
 				return;
@@ -227,6 +236,6 @@ export default function sessionViewExtension(pi: ExtensionAPI) {
 }
 
 function previewOf(turn: SessionTurn): string {
-	const text = turn.prompt.replace(/\s+/g, " ").trim() || (turn.entryId ? "(no text)" : "(prompt compacted)");
+	const text = turn.prompt.replace(/\s+/g, " ").trim() || "(no text)";
 	return text.length > PREVIEW_WIDTH ? `${text.slice(0, PREVIEW_WIDTH)}…` : text;
 }

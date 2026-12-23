@@ -16,7 +16,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { findTranscript, locateTurns, type Transcript, type TurnRows } from "./transcript.js";
-import type { SessionOutline, SessionTurn } from "./turns.js";
+import { canJump, type SessionOutline, type SessionTurn } from "./turns.js";
 
 /**
  * Rail: one short dash per turn, right-aligned, like the table-of-contents
@@ -214,7 +214,7 @@ export function installOutline(tui: TUI, deps: OutlineDeps): InstallResult {
 
 /** Maps turns to transcript rows and scrolls the transcript. */
 class TurnNavigator {
-	private located?: { key: string; at: number; rows: Map<SessionTurn, TurnRows> };
+	private located?: { turns: readonly SessionTurn[]; key: string; at: number; rows: Map<SessionTurn, TurnRows> };
 
 	constructor(
 		private readonly tui: TUI,
@@ -248,7 +248,8 @@ class TurnNavigator {
 	/** Scrolls to the turn's prompt, or to its reply text; returns false when that spot is not on screen. */
 	jumpTo(turn: SessionTurn, reportFailure: boolean, target: JumpTarget = "prompt"): boolean {
 		const transcript = this.transcript;
-		const rows = transcript ? this.locate(transcript, this.deps.getOutline().turns, true).get(turn) : undefined;
+		if (!canJump(turn)) return false;
+		const rows = transcript ? this.locate(transcript, this.deps.getOutline().visibleTurns, true).get(turn) : undefined;
 		if (!transcript || !rows) {
 			if (reportFailure) this.deps.notify(`Turn ${turn.number} is not in the visible transcript`, "warning");
 			return false;
@@ -270,9 +271,9 @@ class TurnNavigator {
 			(count, child) => count + ("children" in child && Array.isArray(child.children) ? child.children.length : 0),
 			0,
 		);
-		const key = `${contentWidth}:${childCount}:${turns.length}:${turns.at(-1)?.entryId ?? ""}`;
+		const key = `${contentWidth}:${childCount}`;
 		const now = Date.now();
-		if (!force && this.located && this.located.key === key && now - this.located.at < LOCATE_REFRESH_MS) {
+		if (!force && this.located?.turns === turns && this.located.key === key && now - this.located.at < LOCATE_REFRESH_MS) {
 			return this.located.rows;
 		}
 		let rows: Map<SessionTurn, TurnRows>;
@@ -281,7 +282,7 @@ class TurnNavigator {
 		} catch {
 			rows = new Map();
 		}
-		this.located = { key, at: now, rows };
+		this.located = { turns, key, at: now, rows };
 		return rows;
 	}
 }
@@ -302,7 +303,7 @@ class TurnRail implements Component {
 	invalidate(): void {}
 
 	render(width: number): string[] {
-		const turns = this.deps.getOutline().turns;
+		const turns = this.deps.getOutline().visibleTurns;
 		this.rowTurns = [];
 		if (turns.length === 0) return [];
 
@@ -324,7 +325,7 @@ class TurnRail implements Component {
 	}
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		const turns = this.deps.getOutline().turns;
+		const turns = this.deps.getOutline().visibleTurns;
 		if (event.type === "wheel") {
 			// Scrolling over the rail steps through turns one at a time.
 			const direction = Math.sign(event.wheelDelta ?? 0);
@@ -378,7 +379,9 @@ class OutlineCard implements Component {
 		private readonly getMaxHeight: () => number,
 		private readonly close: () => void,
 	) {
-		this.selected = Math.max(0, navigator.viewIndex(deps.getOutline().turns));
+		const { turns, visibleTurns } = deps.getOutline();
+		const current = visibleTurns[navigator.viewIndex(visibleTurns)];
+		this.selected = Math.max(0, (current?.number ?? turns.length) - 1);
 	}
 
 	invalidate(): void {}
@@ -403,8 +406,9 @@ class OutlineCard implements Component {
 			if (turn && this.navigator.jumpTo(turn, true, next)) this.target = next;
 		} else if (matchesKey(data, "enter") || matchesKey(data, "l")) {
 			const turn = turns[this.selected];
-			if (turn) this.navigator.jumpTo(turn, true, this.target);
 			this.close();
+			if (turn && !canJump(turn)) this.deps.openTurn(turn);
+			else if (turn) this.navigator.jumpTo(turn, true, this.target);
 			return;
 		} else if (matchesKey(data, "o")) {
 			const turn = turns[this.selected];
@@ -448,9 +452,6 @@ class OutlineCard implements Component {
 
 		const numberWidth = String(turns.at(-1)?.number ?? 0).length;
 		const body: CardRow[] = [];
-		if (outline.compactedTurns > 0) {
-			body.push({ text: theme.fg("dim", theme.italic(`${" ".repeat(numberWidth + 3)}${outline.compactedTurns} earlier turns compacted`)) });
-		}
 		let revealStart = 0;
 		let revealEnd = 0;
 		turns.forEach((turn, index) => {
@@ -463,6 +464,9 @@ class OutlineCard implements Component {
 				revealEnd = body.length;
 			} else {
 				body.push({ text: turnRow(theme, turn, numberWidth, inner, running), turnIndex: index });
+			}
+			if (index + 1 === outline.compactedTurns) {
+				body.push({ text: theme.fg("dim", centered(`── ${outline.compactedTurns} earlier turns compacted ──`, inner)) });
 			}
 		});
 		if (body.length === 0) body.push({ text: theme.fg("dim", "  No turns yet") });
@@ -488,10 +492,12 @@ class OutlineCard implements Component {
 		const title = ` ${theme.fg("accent", theme.bold("Session"))} `;
 		const total = ` ${theme.fg("dim", `${count} ${count === 1 ? "turn" : "turns"}`)} `;
 		const separator = theme.fg("dim", " · ");
+		const selected = turns[this.selected];
+		const jump = selected && canJump(selected);
 		const hint = ` ${[
 			keyHint(theme, "j/k", ""),
-			keyHint(theme, "tab", this.target === "prompt" ? "reply" : "prompt"),
-			keyHint(theme, "⏎", "jump"),
+			...(jump ? [keyHint(theme, "tab", this.target === "prompt" ? "reply" : "prompt")] : []),
+			keyHint(theme, "⏎", jump ? "jump" : "open"),
 			keyHint(theme, "o", "nvim"),
 			keyHint(theme, "esc", ""),
 		].join(separator)} `;
@@ -536,15 +542,16 @@ function borderLine(
 
 function promptText(turn: SessionTurn): string {
 	if (turn.prompt) return turn.prompt.replace(/\s+/g, " ").trim();
-	return turn.entryId ? "(no text)" : "(prompt compacted)";
+	return "(no text)";
 }
 
 /** Unselected turn: number and prompt on one quiet line, with a status mark when relevant. */
 function turnRow(theme: Theme, turn: SessionTurn, numberWidth: number, width: number, running: boolean): string {
-	const status = running ? theme.fg("accent", "⋯") : turn.hasError ? theme.fg("error", "×") : "";
-	const promptWidth = Math.max(4, width - numberWidth - 3 - (status ? 2 : 0));
+	const status = turn.visibility === "partial" ? theme.fg("dim", "partial")
+		: running ? theme.fg("accent", "⋯") : turn.hasError ? theme.fg("error", "×") : "";
+	const promptWidth = Math.max(4, width - numberWidth - 3 - (status ? visibleWidth(status) + 1 : 0));
 	const prompt = truncateToWidth(promptText(turn), promptWidth, "…", Boolean(status));
-	return `  ${theme.fg("dim", String(turn.number).padStart(numberWidth))} ${theme.fg("muted", prompt)}${status ? ` ${status}` : ""}`;
+	return `  ${theme.fg("dim", String(turn.number).padStart(numberWidth))} ${theme.fg(turn.visibility === "compacted" ? "dim" : "muted", prompt)}${status ? ` ${status}` : ""}`;
 }
 
 /** Selected turn: accent marker and number, a bold two-line prompt, then one meta line on the same indent. */
@@ -587,7 +594,8 @@ function selectedRows(
 		turn.hasError ? theme.fg("error", "error") : undefined,
 	].filter((part): part is string => Boolean(part));
 	// Shows that the transcript is parked on the reply rather than the prompt.
-	const place = target === "answer" ? theme.fg("accent", "↳ reply") : undefined;
+	const place = turn.visibility !== "visible" ? theme.fg("dim", turn.visibility)
+		: target === "answer" ? theme.fg("accent", "↳ reply") : undefined;
 	const metaText = [place, meta.length > 0 ? theme.fg("dim", meta.join(" · ")) : undefined, ...flags]
 		.filter((part): part is string => Boolean(part))
 		.join(theme.fg("dim", " · "));

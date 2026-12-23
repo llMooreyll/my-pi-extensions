@@ -10,7 +10,7 @@ import {
 	UserMessageComponent,
 } from "@earendil-works/pi-coding-agent";
 import { type Component, Container, ScrollView } from "@earendil-works/pi-tui";
-import { textOf, type SessionTurn } from "./turns.js";
+import { canJump, textOf, type SessionTurn } from "./turns.js";
 
 export interface Transcript {
 	scrollView: ScrollView;
@@ -101,7 +101,7 @@ function collectAnchors(transcript: Transcript, contentWidth: number): { prompts
 		let lastSkillIndex = Number.NEGATIVE_INFINITY;
 		chat.children.forEach((component, index) => {
 			if (component instanceof SkillInvocationMessageComponent) {
-				prompts.push({ row });
+				prompts.push({ row, messageId: (component as unknown as { messageId?: string }).messageId });
 				lastSkillIndex = index;
 			} else if (component instanceof UserMessageComponent) {
 				const messageId = (component as unknown as { messageId?: string }).messageId;
@@ -135,20 +135,18 @@ export function locateTurns(
 ): Map<SessionTurn, TurnRows> {
 	const { prompts, replies } = collectAnchors(transcript, contentWidth);
 	const promptRows = new Map<SessionTurn, number>();
-	const used = new Set<PromptAnchor>();
 	const byId = new Map<string, PromptAnchor>();
 	for (const anchor of prompts) if (anchor.messageId) byId.set(anchor.messageId, anchor);
 
-	const candidates = turns.filter((turn) => turn.entryId !== undefined && turn.hasPromptText);
+	const candidates = turns.filter(canJump);
 	for (const turn of candidates) {
-		const anchor = byId.get(turn.entryId!);
+		const anchor = byId.get(turn.entryId);
 		if (!anchor) continue;
 		promptRows.set(turn, anchor.row);
-		used.add(anchor);
 	}
 
 	const remainingTurns = candidates.filter((turn) => !promptRows.has(turn));
-	const remainingAnchors = prompts.filter((anchor) => !used.has(anchor));
+	const remainingAnchors = prompts.filter((anchor) => !anchor.messageId);
 	const pairs = Math.min(remainingTurns.length, remainingAnchors.length);
 	for (let offset = 1; offset <= pairs; offset++) {
 		promptRows.set(remainingTurns[remainingTurns.length - offset]!, remainingAnchors[remainingAnchors.length - offset]!.row);
