@@ -78,12 +78,16 @@ export interface BoardFile {
 
 /** Filesystem/git facts the validator needs; injected so the parser stays pure. */
 export interface ValidationContext {
-	/** Entry ids present in docs/board/ at git HEAD (rule 3: ids may not disappear). */
+	/** Entry ids protected against deletion. */
 	headIds: Set<string>;
 	/** Repo-relative path exists. */
 	fileExists(path: string): boolean;
 	/** GitHub-style anchors of the Markdown file at `path`, or undefined if not Markdown/unreadable. */
 	anchorsOf(path: string): Set<string> | undefined;
+	/** Whether headings of this target can be shown in a diagnostic. */
+	canSuggestAnchors?(path: string): boolean;
+	/** Same-name files as link paths relative to the referring document. */
+	suggestFiles?(target: string, from: string): string[];
 }
 
 // ---- Change log: <main repo>/.pi/changes/<sessionId>.jsonl, one JSON object per line ----
@@ -117,6 +121,7 @@ export interface ChangeEvent {
 	/** Repo-relative path, relative to the worktree root for members. */
 	path: string;
 	message: string;
+	/** Comma-separated task IDs. */
 	task?: string;
 	category: "plan" | "code";
 	/** write to a path that did not exist before. */

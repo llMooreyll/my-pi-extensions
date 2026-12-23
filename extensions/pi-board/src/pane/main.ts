@@ -431,6 +431,7 @@ function showTaskChanges(): void {
 		return;
 	}
 	taskFilter = item.entry.id;
+	showPlanChanges = true;
 	tabState("changes").cursor = undefined;
 	tabState("changes").scroll = 0;
 	switchTab("changes");
@@ -614,10 +615,10 @@ function main(): void {
 	process.on("SIGTERM", quit);
 	process.on("SIGHUP", quit);
 	process.on("exit", () => out.write(screen.leave));
-	stopWatch = watchSources(args.root, () => {
-		const before = JSON.stringify(board.board.entries.map((e) => [e.id, e.status, e.fields, e.body])) + board.issues.length;
+	stopWatch = watchSources(args.root, () => board, () => {
+		const before = JSON.stringify([board.files, board.issues]);
 		board = loadBoard(args.root);
-		const after = JSON.stringify(board.board.entries.map((e) => [e.id, e.status, e.fields, e.body])) + board.issues.length;
+		const after = JSON.stringify([board.files, board.issues]);
 		const logChanged = changeLog.poll();
 		if (before !== after || logChanged) render();
 		else if (flash && Date.now() >= flash.until) render();

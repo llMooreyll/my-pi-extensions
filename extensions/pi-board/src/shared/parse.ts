@@ -585,6 +585,26 @@ function resolveRelative(dir: string, rel: string): string {
 // Validation
 // ---------------------------------------------------------------------------------------------
 
+function nearbyAnchors(wanted: string, anchors: Set<string>): string[] {
+	// Include both ends so short headings can still share a pair after a typo.
+	const pairs = (s: string) => {
+		const chars = [...` ${s} `];
+		return new Set(chars.slice(1).map((c, i) => chars[i] + c));
+	};
+	const query = pairs(wanted);
+	const matches: { anchor: string; score: number }[] = [];
+	for (const anchor of anchors) {
+		if (!anchor) continue;
+		const candidate = pairs(anchor);
+		let common = 0;
+		for (const pair of candidate) if (query.has(pair)) common++;
+		const score = (2 * common) / (query.size + candidate.size);
+		const partial = Math.min(anchor.length, wanted.length) >= 2 && (anchor.includes(wanted) || wanted.includes(anchor));
+		if (score >= 0.4 || partial) matches.push({ anchor, score });
+	}
+	return matches.sort((a, b) => b.score - a.score).slice(0, 3).map(({ anchor }) => `#${anchor}`);
+}
+
 /**
  * Consistency rules of DESIGN §4.2: 3 (ids may not disappear since git HEAD), 4, 5, 6, 7, 8.
  * Format rules 1, 2 and the duplicate-id half of 3 are reported by parseBoard() in `board.issues`;
@@ -605,7 +625,7 @@ export function validateBoard(board: Board, ctx: ValidationContext): BoardIssue[
 			line: 0,
 			id,
 			rule: "head-id",
-					message: `${id} exists at git HEAD but is gone now; restore its entry and only change its status (e.g. done, dropped, superseded) instead of deleting it.`,
+					message: `${id} is missing. Restore the entry and update its status instead of deleting it.`,
 		});
 	}
 
@@ -625,19 +645,24 @@ export function validateBoard(board: Board, ctx: ValidationContext): BoardIssue[
 						line,
 						id: e.id,
 						rule: "ref",
-					message: `${e.id}: \`${ref.field}\` points to ${ref.id}, which does not exist; use an existing id or create ${ref.id} first.`,
+					message: `${e.id}: \`${ref.field}\` points to ${ref.id}, which does not exist. Check the ID or add ${ref.id}.`,
 					});
 				}
 				continue;
 			}
 			const target = ref.target as string;
+			const outside = target === ".." || target.startsWith("../");
 			if (!ctx.fileExists(target)) {
+				const files = outside ? [] : ctx.suggestFiles?.(target, e.file) ?? [];
+				const hint = files.length
+					? `Files with that name, relative to ${e.file}: ${files.join(", ")}.`
+					: `Check that the file exists and the path is relative to ${e.file}.`;
 				issues.push({
 					file: e.file,
 					line,
 					id: e.id,
 					rule: "link-file",
-					message: `${e.id}: link in \`${ref.field}\` points to missing file ${target}; fix the relative path (it is relative to ${e.file}).`,
+					message: `${e.id}: link in \`${ref.field}\` points to ${target}, which was not found. ${hint}`,
 				});
 				continue;
 			}
@@ -645,12 +670,15 @@ export function validateBoard(board: Board, ctx: ValidationContext): BoardIssue[
 				if (!anchorCache.has(target)) anchorCache.set(target, ctx.anchorsOf(target));
 				const anchors = anchorCache.get(target);
 				if (anchors && !anchors.has(ref.anchor)) {
+					const show = !outside && (ctx.canSuggestAnchors?.(target) ?? true);
+					const matches = show ? nearbyAnchors(ref.anchor, anchors) : [];
+					const hint = matches.length ? ` Similar anchors: ${matches.join(", ")}.` : " Check the heading's GitHub-style anchor.";
 					issues.push({
 						file: e.file,
 						line,
 						id: e.id,
 						rule: "link-anchor",
-					message: `${e.id}: link in \`${ref.field}\` points to #${ref.anchor}, but ${target} has no such heading; use an existing heading's GitHub-style anchor.`,
+						message: `${e.id}: link in \`${ref.field}\` points to #${ref.anchor}, but ${target} has no such heading.${hint}`,
 					});
 				}
 			}

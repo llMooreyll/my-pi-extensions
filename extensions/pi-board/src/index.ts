@@ -13,15 +13,12 @@ import {
 } from "./changes.ts";
 import { type DiffResult, normalizePatch, truncateDiff, unifiedDiff } from "./diff.ts";
 import {
-	BASH_BOARD_REASON,
 	MEMBER_BOARD_REASON,
 	type PendingPlanWrites,
 	bashWritesBoard,
-	checkMessage,
 	checkPlanWrite,
-	checkTask,
-	currentPlanFiles,
 	projectContent,
+	startBoardReview,
 } from "./guard.ts";
 import { createPaneController, inTmux, type PaneController } from "./pane-launcher.ts";
 import {
@@ -29,14 +26,15 @@ import {
 	boardRootFor,
 	currentActor,
 	isEnabled,
+	isIgnored,
 	isPlanPath,
 	type ProjectInfo,
+	projectTarget,
 	readText,
 	resolveProject,
 	resolveTarget,
-	toRepoPath,
 } from "./project.ts";
-import { MEMBER_RULES_TEXT, REMINDER_TEXT, RULES_SECTION, RULES_TEXT } from "./prompt.ts";
+import { MEMBER_RULES_TEXT, RULES_SECTION, RULES_TEXT } from "./prompt.ts";
 import { BOARD_DIR, BUILTIN_SECTIONS } from "./shared/parse.ts";
 import type { ChangeEvent } from "./shared/types.ts";
 import { type QuoteServer, socketPathFor, startQuoteServer } from "./socket.ts";
@@ -66,7 +64,9 @@ export default function piBoard(pi: ExtensionAPI) {
 	const pending: PendingPlanWrites = new Map();
 	/** write targets as they were before execution, for the change log diff. */
 	const snapshots = new Map<string, { existed: boolean; before: string | undefined; skipDiff: boolean }>();
-	const turnState = { planTouched: false, reminded: false };
+	let turnPrompt: string | undefined;
+	let boardToolsAvailable = false;
+	let review: ReturnType<typeof startBoardReview> | undefined;
 
 	// ---- enabling (DESIGN §2) ----
 
@@ -75,6 +75,7 @@ export default function piBoard(pi: ExtensionAPI) {
 		enabled = isEnabled(project);
 		if (enabled && !toolsRegistered) {
 			registerBoardTools(pi, cwd);
+			if (actor.isLead) registerReviewHooks();
 			toolsRegistered = true;
 		}
 	};
@@ -141,126 +142,116 @@ export default function piBoard(pi: ExtensionAPI) {
 		stopServices();
 	});
 
-	// ---- prompt rules, turns (DESIGN §6, §7) ----
+	// ---- user request and validation boundaries ----
+
+	const beginReview = (ctx: ExtensionContext, newlyEnabled: boolean): void => {
+		if (!actor.isLead || !services) return;
+		review = startBoardReview(boardRootFor(project, actor), newlyEnabled);
+		if (turnPrompt === undefined) return;
+		try {
+			services.log.nextTurn(turnPrompt);
+			services.log.writeLeadState();
+			services.widget?.refresh();
+		} catch (error) {
+			warn(ctx, `could not record the turn: ${(error as Error).message}`);
+		}
+	};
+
+	// The first board may be created by any tool, including a migration script.
+	const activateBoard = (ctx: ExtensionContext): void => {
+		if (enabled || !isEnabled(project)) return;
+		syncProject(ctx.cwd);
+		startServices(ctx);
+		beginReview(ctx, true);
+	};
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		latestCtx = ctx;
+		turnPrompt = event.messageType === "user" ? event.prompt : undefined;
 		if (!enabled) {
-			// docs/board/ may have been created after startup (by the user or a migration).
 			syncProject(ctx.cwd);
 			if (!enabled) return;
 			startServices(ctx);
 		}
 		const sections = (event.systemPromptOptions.sections ??= {});
 		sections[RULES_SECTION] = actor.isLead ? RULES_TEXT : MEMBER_RULES_TEXT;
+		beginReview(ctx, false);
+	});
 
-		if (event.messageType !== "user") return;
-		turnState.planTouched = false;
-		turnState.reminded = false;
-		if (!actor.isLead || !services) return;
-		try {
-			services.log.nextTurn(event.prompt);
-			services.log.writeLeadState();
-			services.widget?.refresh();
-		} catch (error) {
-			warn(ctx, `could not record the turn: ${(error as Error).message}`);
-		}
+	function registerReviewHooks(): void {
+		pi.on("turn_end", async (event) => {
+			if (!review || event.outcome !== "completed") return;
+			if (event.toolResults.every((r) => ["read", "ls", "find", "grep"].includes(r.toolName))) return;
+			const notice = review.check(false);
+			if (!notice) return;
+			return {
+				entries: [...event.entries, { type: "custom_message", customType: "pi-board", content: notice.content, display: false }],
+			};
+		});
+
+		pi.on("agent_before_settle", async (event) => {
+			if (event.outcome !== "completed" || event.continue || event.context.pendingMessages.length) return;
+			const notice = review?.check(true);
+			if (!notice) return;
+			return {
+				entries: [...event.entries, { type: "custom_message", customType: "pi-board", content: notice.content, display: notice.blocked }],
+				continue: !notice.blocked,
+			};
+		});
+	}
+
+	// A batch that creates the board still uses the original tool parameters.
+	pi.on("turn_start", async () => {
+		boardToolsAvailable = enabled;
+	});
+
+	pi.on("agent_settled", async () => {
+		review = undefined;
+		turnPrompt = undefined;
 	});
 
 	pi.on("agent_end", async () => {
-		// Nothing of this run is in flight any more; drop whatever tool_execution_end did not clean up.
 		pending.clear();
 		snapshots.clear();
 		services?.widget?.refresh();
 	});
 
-	// ---- tool_call: arguments, plan validation, bash (DESIGN §4, §5) ----
+	// ---- write preflight ----
 
 	pi.on("tool_call", async (event, ctx) => {
-		if (!enabled) return;
 		const input = event.input as Record<string, unknown>;
-
-		if (event.toolName === "bash") {
-			try {
-				return typeof input.command === "string" && bashWritesBoard(input.command)
-					? { block: true, reason: BASH_BOARD_REASON }
-					: undefined;
-			} catch (error) {
-				warn(ctx, `bash check skipped: ${(error as Error).message}`);
-				return undefined;
-			}
+		if (event.toolName === "bash" && !actor.isLead && typeof input.command === "string" && bashWritesBoard(input.command)) {
+			return { block: true, reason: MEMBER_BOARD_REASON };
 		}
 		if (event.toolName !== "write" && event.toolName !== "edit") return;
-
-		try {
-			return checkWriteOrEdit(event.toolCallId, event.toolName as "write" | "edit", input, ctx);
-		} catch (error) {
-			pending.delete(event.toolCallId);
-			// Fail closed for the plan documents; a bug must not make every other write fail.
-			if (targetsPlan(input, ctx)) {
-				return {
-					block: true,
-					reason: `pi-board: the ${BOARD_DIR}/ check failed internally (${(error as Error).message}), so this change to a plan document was not applied. Retry; if it keeps failing, tell the user.`,
-				};
-			}
-			warn(ctx, `pi-board check skipped: ${(error as Error).message}`);
-			return undefined;
-		}
-	});
-
-	const targetsPlan = (input: Record<string, unknown>, ctx: ExtensionContext): boolean => {
-		try {
-			const path = typeof input.path === "string" ? input.path : "";
-			if (path === "") return false;
-			const abs = resolveTarget(path, ctx.cwd);
-			return isPlanPath(toRepoPath(abs, project.root)) || abs.startsWith(`${join(project.mainRoot, BOARD_DIR)}/`);
-		} catch {
-			return false;
-		}
-	};
-
-	const checkWriteOrEdit = (
-		toolCallId: string,
-		toolName: "write" | "edit",
-		input: Record<string, unknown>,
-		ctx: ExtensionContext,
-	): { block: true; reason: string } | undefined => {
-		const path = typeof input.path === "string" ? input.path : "";
-		if (path === "") return undefined;
-		const abs = resolveTarget(path, ctx.cwd);
-		const repoPath = toRepoPath(abs, project.root);
-		const inPlan = targetsPlan(input, ctx);
-
+		if (typeof input.path !== "string" || !input.path) return;
+		const abs = resolveTarget(input.path, ctx.cwd);
+		const target = projectTarget(abs, project);
+		if (!target) return;
+		const { root, path: repoPath } = target;
+		const inPlan = isPlanPath(repoPath);
+		if (!enabled && !inPlan) return;
 		if (inPlan && !actor.isLead) return { block: true, reason: MEMBER_BOARD_REASON };
-
-		const badMessage = checkMessage(input);
-		if (badMessage) return { block: true, reason: badMessage };
-
-		const boardRoot = boardRootFor(project, actor);
-		let planFiles = currentPlanFiles(boardRoot, pending);
+		if (boardToolsAvailable && typeof input.message !== "string" && (inPlan || !project.isGit || !isIgnored(root, repoPath))) {
+			return { block: true, reason: "pi-board: Include a `message` describing what changed and why." };
+		}
 
 		if (inPlan) {
-			turnState.planTouched = true;
-			const base = latestPendingContent(abs) ?? readText(abs);
-			const content = projectContent(toolName, input, base);
-			if (typeof content === "object") return { block: true, reason: content.error };
-			if (content !== undefined) {
-				const result = checkPlanWrite({ root: project.root, repoPath, content, pending });
-				if (result.reason) return { block: true, reason: result.reason };
-				planFiles = result.projected;
-				pending.set(toolCallId, { abs, repoPath, content });
+			try {
+				const base = latestPendingContent(abs) ?? readText(abs);
+				const content = projectContent(event.toolName as "write" | "edit", input, base);
+				if (typeof content === "object") return { block: true, reason: content.error };
+				if (content !== undefined) {
+					const reason = checkPlanWrite({ root, repoPath, content, pending });
+					if (reason) return { block: true, reason };
+					pending.set(event.toolCallId, { abs, repoPath, content });
+				}
+			} catch (error) {
+				return { block: true, reason: `pi-board: Could not check ${repoPath}: ${(error as Error).message}` };
 			}
 		}
-
-		const badTask = checkTask(input, planFiles);
-		if (badTask) {
-			pending.delete(toolCallId);
-			return { block: true, reason: badTask };
-		}
-
-		if (toolName === "write") snapshots.set(toolCallId, snapshotOf(abs));
-		return undefined;
-	};
+		if (event.toolName === "write") snapshots.set(event.toolCallId, snapshotOf(abs));
+	});
 
 	const latestPendingContent = (abs: string): string | undefined => {
 		let found: string | undefined;
@@ -284,37 +275,30 @@ export default function piBoard(pi: ExtensionAPI) {
 		snapshots.delete(event.toolCallId);
 	});
 
-	// ---- tool_result: change log, reminder, merged events (DESIGN §6, §7) ----
+	// ---- change log ----
 
 	pi.on("tool_result", async (event, ctx) => {
-		// The tool finished: the disk now has its effect, so it no longer needs an in-memory overlay.
 		pending.delete(event.toolCallId);
-		if (!enabled || !services) return;
+		activateBoard(ctx);
+		if (!services || event.isError) return;
 		if (event.toolName === "team_integrate") {
 			recordMerge(event, ctx);
 			return;
 		}
 		if (event.toolName !== "write" && event.toolName !== "edit") return;
-		if (event.isError) return;
-
 		const input = event.input;
-		const path = typeof input.path === "string" ? input.path : "";
-		if (path === "") return;
-		const repoPath = toRepoPath(resolveTarget(path, ctx.cwd), project.root);
-		const category = isPlanPath(repoPath) ? "plan" : "code";
-
+		if (typeof input.path !== "string" || !input.path) return;
+		const target = projectTarget(resolveTarget(input.path, ctx.cwd), project);
+		if (!target) return;
+		const category = isPlanPath(target.path) ? "plan" : "code";
+		if (category !== "plan" && project.isGit && isIgnored(target.root, target.path)) return;
+		review?.recordWrite();
 		try {
-			recordChange(event.toolName as "write" | "edit", event.toolCallId, input, event.details, repoPath, category);
+			recordChange(event.toolName as "write" | "edit", event.toolCallId, input, event.details, target.path, category);
 		} catch (error) {
 			warn(ctx, `could not record the change: ${(error as Error).message}`);
 		}
 		services.widget?.refresh();
-
-		if (actor.isLead && category === "code" && !turnState.planTouched && !turnState.reminded) {
-			turnState.reminded = true;
-			return { content: [...event.content, { type: "text" as const, text: REMINDER_TEXT }] };
-		}
-		return undefined;
 	});
 
 	const recordChange = (
@@ -347,7 +331,7 @@ export default function piBoard(pi: ExtensionAPI) {
 		const cut = truncateDiff(diff.diff);
 
 		const lead = actor.isLead ? undefined : readLeadState(project.mainRoot);
-		const task = typeof input.task === "string" && input.task.trim() !== "" ? input.task.trim() : undefined;
+		const task = typeof input.task === "string" ? input.task.trim() || undefined : undefined;
 		const event: ChangeEvent = {
 			type: "change",
 			id: log.nextChangeId(),
@@ -360,7 +344,7 @@ export default function piBoard(pi: ExtensionAPI) {
 			leadSession: actor.isLead ? log.session : (lead?.session ?? ""),
 			tool,
 			path: repoPath,
-			message: typeof input.message === "string" ? input.message.trim() : "",
+			message: (typeof input.message === "string" && input.message.trim()) || (created ? "Created file" : "Updated file"),
 			task,
 			category,
 			created,
@@ -383,6 +367,7 @@ export default function piBoard(pi: ExtensionAPI) {
 		const text = event.content.map((c) => (c.type === "text" ? (c.text ?? "") : "")).join("\n");
 		if (!/^Applied \d+ file/.test(text)) return;
 
+		review?.recordWrite();
 		const name = typeof event.input.name === "string" ? event.input.name.trim() : "";
 		const memberId = details?.memberId ?? details?.instanceId ?? lookupMemberId(ctx, name);
 		if (!memberId) {

@@ -1,64 +1,18 @@
 // Reads docs/board/ and .pi/changes/ from the main repo and keeps them current.
 // The pane never writes either location.
 
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, watch, type FSWatcher } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readSync, statSync, watch, type FSWatcher } from "node:fs";
 import { join } from "node:path";
-import { markdownAnchors, parseBoard, validateBoard } from "../shared/parse.ts";
-import type { Board, BoardFile, BoardIssue, ChangeEvent, ChangeLogEvent, TurnEvent } from "../shared/types.ts";
+import { inspectBoard } from "../guard.ts";
+import type { ChangeEvent, ChangeLogEvent, TurnEvent } from "../shared/types.ts";
 
 export const BOARD_DIR = "docs/board";
 export const CHANGES_DIR = ".pi/changes";
 
-export interface BoardState {
-	board: Board;
-	/** Raw docs/board/*.md contents the board was parsed from (used to rebuild the turn-start board). */
-	files: BoardFile[];
-	/** Parse issues plus consistency issues (rule 3 skipped: it needs git HEAD). */
-	issues: BoardIssue[];
-	loadedAt: Date;
-}
+export type BoardState = ReturnType<typeof loadBoard>;
 
-export function loadBoard(root: string): BoardState {
-	const dir = join(root, BOARD_DIR);
-	const files: BoardFile[] = [];
-	if (existsSync(dir)) {
-		for (const name of readdirSync(dir).sort()) {
-			if (!name.endsWith(".md")) continue;
-			const path = `${BOARD_DIR}/${name}`;
-			try {
-				files.push({ path, content: readFileSync(join(root, path), "utf8") });
-			} catch {
-				// File vanished between readdir and read; the watcher reloads shortly.
-			}
-		}
-	}
-	const board = parseBoard(files);
-	const anchorCache = new Map<string, Set<string> | undefined>();
-	const consistency = validateBoard(board, {
-		headIds: new Set(),
-		fileExists: (p) => existsSync(join(root, p)),
-		anchorsOf: (p) => {
-			if (anchorCache.has(p)) return anchorCache.get(p);
-			let anchors: Set<string> | undefined;
-			if (p.endsWith(".md")) {
-				try {
-					anchors = markdownAnchors(readFileSync(join(root, p), "utf8"));
-				} catch {
-					anchors = undefined;
-				}
-			}
-			anchorCache.set(p, anchors);
-			return anchors;
-		},
-	});
-	const seen = new Set<string>();
-	const issues = [...board.issues, ...consistency].filter((i) => {
-		const key = `${i.file}:${i.line}:${i.message}`;
-		if (seen.has(key)) return false;
-		seen.add(key);
-		return true;
-	});
-	return { board, files, issues, loadedAt: new Date() };
+export function loadBoard(root: string) {
+	return { ...inspectBoard(root), loadedAt: new Date() };
 }
 
 export interface TurnGroup {
@@ -163,7 +117,7 @@ export class ChangeLog {
 	}
 }
 
-function sourcesSignature(root: string): string {
+function sourcesSignature(root: string, state: BoardState): string {
 	const parts: string[] = [];
 	for (const rel of [BOARD_DIR, CHANGES_DIR]) {
 		const abs = join(root, rel);
@@ -177,11 +131,26 @@ function sourcesSignature(root: string): string {
 			}
 		}
 	}
+	// Links can resolve or break without a board edit or change-log record.
+	const targets = new Set<string>();
+	for (const entry of state.board.entries) {
+		for (const ref of entry.refs) {
+			if (ref.target && !ref.target.startsWith("../")) targets.add(ref.target);
+		}
+	}
+	for (const target of targets) {
+		try {
+			const s = statSync(join(root, target));
+			parts.push(`${target}:${s.size}:${s.mtimeMs}`);
+		} catch {
+			// A missing target drops out of the signature.
+		}
+	}
 	return parts.join("|");
 }
 
 /** Watches the board and change directories; calls `onChange` debounced. Re-arms when a directory appears. */
-export function watchSources(root: string, onChange: () => void): () => void {
+export function watchSources(root: string, state: () => BoardState, onChange: () => void): () => void {
 	const watchers = new Map<string, FSWatcher>();
 	let timer: NodeJS.Timeout | undefined;
 	const fire = () => {
@@ -207,10 +176,10 @@ export function watchSources(root: string, onChange: () => void): () => void {
 	arm();
 	// fs.watch misses events on some setups and cannot watch directories that do not exist yet;
 	// the interval re-arms and fires only when a file's size or mtime changed.
-	let signature = sourcesSignature(root);
+	let signature = sourcesSignature(root, state());
 	const interval = setInterval(() => {
 		arm();
-		const next = sourcesSignature(root);
+		const next = sourcesSignature(root, state());
 		if (next !== signature) {
 			signature = next;
 			fire();

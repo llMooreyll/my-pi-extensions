@@ -1,35 +1,10 @@
-// tool_call checks: write/edit arguments (DESIGN §5), plan-document validation (§4.1-§4.3), bash writes to docs/board/.
-
 import { join } from "node:path";
 import { BOARD_DIR, allIssues, canonicalId, markdownAnchors, parseBoard } from "./shared/parse.ts";
-import type { Board, BoardFile, BoardIssue, ValidationContext } from "./shared/types.ts";
-import { fileExists as pathExists, headBoardFiles, readBoardDir, readText } from "./project.ts";
+import type { BoardFile, BoardIssue } from "./shared/types.ts";
+import { fileExists, headBoardFiles, linkHintContext, readBoardDir, readText } from "./project.ts";
 
-export const MESSAGE_MIN = 10;
-export const MESSAGE_MAX = 120;
-
-/** Projected plan content of write/edit calls that passed validation and have not finished executing yet. */
+/** Plan writes that passed preflight but have not finished executing. */
 export type PendingPlanWrites = Map<string, { abs: string; repoPath: string; content: string }>;
-
-export function checkMessage(input: Record<string, unknown>): string | undefined {
-	const raw = typeof input.message === "string" ? input.message.trim() : "";
-	const length = [...raw].length;
-	if (length >= MESSAGE_MIN && length <= MESSAGE_MAX) return undefined;
-	return (
-		`pi-board: \`message\` must be ${MESSAGE_MIN}-${MESSAGE_MAX} characters (got ${length}). ` +
-		"Write one sentence saying what changed and why, e.g. \"Default punctuation engine switched to ct-punc, implementing D26\"; " +
-		"\"update file\" is not acceptable. Resubmit the same call with a proper message."
-	);
-}
-
-/** Validates the optional `task` argument against the tasks of the given plan files. */
-export function checkTask(input: Record<string, unknown>, files: Map<string, string>): string | undefined {
-	const task = typeof input.task === "string" ? input.task.trim() : "";
-	if (task === "") return undefined;
-	const board = parseBoard(toBoardFiles(files));
-	if (/^T\d+$/.test(task) && board.byId.has(canonicalId(task))) return undefined;
-	return `pi-board: \`task\` ${task} does not exist in ${BOARD_DIR}/tasks.md; pass an existing task id such as T12, or omit \`task\`.`;
-}
 
 function toBoardFiles(files: Map<string, string>): BoardFile[] {
 	return [...files].map(([path, content]) => ({ path, content: stripBom(content) }));
@@ -44,9 +19,26 @@ function issueKey(i: BoardIssue): string {
 	return `${i.file}|${i.rule ?? ""}|${i.id ?? ""}|${i.message}`;
 }
 
+/** Count repeated diagnostics separately without treating line shifts as new errors. */
+function newIssues(before: BoardIssue[], after: BoardIssue[]): BoardIssue[] {
+	const remaining = new Map<string, number>();
+	for (const issue of before) {
+		const key = issueKey(issue);
+		remaining.set(key, (remaining.get(key) ?? 0) + 1);
+	}
+	return after.filter((issue) => {
+		const key = issueKey(issue);
+		const count = remaining.get(key) ?? 0;
+		if (!count) return true;
+		remaining.set(key, count - 1);
+		return false;
+	});
+}
+
 function formatIssue(i: BoardIssue): string {
 	const where = i.line > 0 ? `${i.file}:${i.line}` : i.file;
-	return `- ${where}${i.id ? ` [${i.id}]` : ""} ${i.message}`;
+	const message = i.id && i.message.startsWith(`${i.id}: `) ? i.message.slice(i.id.length + 2) : i.message;
+	return `- ${where}${i.id ? ` [${i.id}]` : ""} ${message}`;
 }
 
 /**
@@ -73,9 +65,7 @@ export function projectContent(
 		const index = oldText === "" ? -1 : text.indexOf(oldText);
 		if (index < 0 || text.indexOf(oldText, index + 1) >= 0) {
 			return {
-				error:
-					`pi-board: edits to docs/board/ files must copy oldText verbatim, but edits[${i}].oldText does not match the current file exactly once (no fuzzy matching here). ` +
-					"Read the file again with the read tool and resubmit with oldText copied exactly, whitespace and quotes included.",
+				error: `pi-board: edits[${i}].oldText must match exactly once. Reread the file and copy the original text verbatim.`,
 			};
 		}
 		found.push({ index, length: oldText.length, newText });
@@ -112,69 +102,92 @@ export function currentPlanFiles(root: string, pending: PendingPlanWrites): Map<
 	return files;
 }
 
-function validationContext(root: string, files: Map<string, string>, headIds: Set<string>): ValidationContext {
-	const anchorCache = new Map<string, Set<string> | undefined>();
-	return {
+/** Only identity changes need to be stopped before a write. */
+export function checkPlanWrite(args: PlanCheckArgs): string | undefined {
+	if (!/^docs\/board\/[^/]+\.md$/.test(args.repoPath)) return undefined;
+	const files = currentPlanFiles(args.root, args.pending);
+	const before = parseBoard(toBoardFiles(files));
+	files.set(args.repoPath, args.content);
+	const after = parseBoard(toBoardFiles(files));
+
+	const problems = newIssues(before.issues, after.issues).filter((issue) => issue.rule === "dup-id");
+	for (const entry of before.entries) {
+		if (!after.byId.has(canonicalId(entry.id))) {
+			problems.push({ file: entry.file, line: 0, id: entry.id, message: "Keep the entry and update its status instead of deleting it." });
+		}
+	}
+	return problems.length ? issueReport("Change not applied", problems) : undefined;
+}
+
+function committedIds(root: string): Set<string> {
+	return new Set(parseBoard(headBoardFiles(root)).entries.map((e) => e.id));
+}
+
+/** The pane and the agent check the same on-disk board, including linked documents. */
+export function inspectBoard(root: string, headIds = committedIds(root)) {
+	const errors: BoardIssue[] = [];
+	const contents = readBoardDir(root, (file) => errors.push({ file, line: 0, rule: "read", message: "Could not read board data." }));
+	const files = toBoardFiles(contents);
+	const board = parseBoard(files);
+	const issues = allIssues(board, {
 		headIds,
-		fileExists: (path) => files.has(path) || pathExists(join(root, path)),
+		...linkHintContext(root),
+		fileExists: (path) => contents.has(path) || fileExists(join(root, path)),
 		anchorsOf: (path) => {
-			if (anchorCache.has(path)) return anchorCache.get(path);
-			let anchors: Set<string> | undefined;
-			const inBoard = files.get(path);
-			if (inBoard !== undefined) anchors = markdownAnchors(stripBom(inBoard));
-			else if (path.endsWith(".md")) {
-				const text = readText(join(root, path));
-				if (text !== undefined) anchors = markdownAnchors(stripBom(text));
+			if (!path.endsWith(".md")) return undefined;
+			const text = contents.get(path) ?? readText(join(root, path));
+			return text === undefined ? undefined : markdownAnchors(stripBom(text));
+		},
+	});
+	return { board, files, issues: [...errors, ...issues] };
+}
+
+function issueReport(title: string, issues: BoardIssue[]): string {
+	const lines = issues.slice(0, 30).map(formatIssue);
+	if (issues.length > lines.length) lines.push(`- … and ${issues.length - lines.length} more`);
+	return [`[pi-board] ${title}:`, ...lines].join("\n");
+}
+
+/** One user request may span many tool batches and several attempts to settle. */
+export function startBoardReview(root: string, newlyEnabled: boolean) {
+	const headIds = committedIds(root);
+	const initial = newlyEnabled ? undefined : inspectBoard(root, headIds);
+	// A commit during the request must not erase evidence of a removed entry.
+	for (const entry of initial?.board.entries ?? []) headIds.add(entry.id);
+	let previousIssues = initial?.issues ?? [];
+	let changed = newlyEnabled;
+	const attempts = new Set<string>();
+
+	return {
+		recordWrite() {
+			changed = true;
+		},
+		check(final: boolean) {
+			if (final) {
+				for (const id of committedIds(root)) headIds.add(id);
 			}
-			anchorCache.set(path, anchors);
-			return anchors;
+			const { files, issues } = inspectBoard(root, headIds);
+			const added = newIssues(previousIssues, issues);
+			previousIssues = issues;
+			if (!changed && initial) {
+				changed = added.length > 0 || files.length !== initial.files.length || files.some((f, i) =>
+					f.path !== initial.files[i].path || f.content !== initial.files[i].content);
+			}
+			if (!final) {
+				if (!added.length) return;
+				return { content: issueReport("Pending board issues", added), blocked: false };
+			}
+			// A read-only request does not authorize repairs to pre-existing errors.
+			if (!changed || !issues.length) return;
+			const signature = JSON.stringify(issues.map(issueKey).sort());
+			if (attempts.has(signature)) {
+				return { content: issueReport("Board validation blocked", issues), blocked: true };
+			}
+			attempts.add(signature);
+			return { content: issueReport("Resolve these board errors before finishing", issues), blocked: false };
 		},
 	};
 }
-
-function boardIssues(root: string, files: Map<string, string>, headIds: Set<string>): { board: Board; issues: BoardIssue[] } {
-	const board = parseBoard(toBoardFiles(files));
-	return { board, issues: allIssues(board, validationContext(root, files, headIds)) };
-}
-
-export interface PlanCheckResult {
-	/** Rejection text for the AI; undefined when the write may proceed. */
-	reason?: string;
-	/** Plan files after the write, for the `task` check. */
-	projected: Map<string, string>;
-}
-
-/**
- * DESIGN §4.1: validates all of docs/board/ with the written file replaced by its new content.
- * A write is rejected when it introduces problems that the current files do not already have, so that a board with
- * several broken files can still be repaired one file at a time.
- */
-export function checkPlanWrite(args: PlanCheckArgs): PlanCheckResult {
-	const baseFiles = currentPlanFiles(args.root, args.pending);
-	const projected = new Map(baseFiles);
-	// Nested or non-Markdown files under docs/board/ are not part of the board.
-	if (!/^docs\/board\/[^/]+\.md$/.test(args.repoPath)) return { projected };
-	projected.set(args.repoPath, args.content);
-
-	const headIds = new Set(parseBoard(headBoardFiles(args.root)).entries.map((e) => e.id));
-	const before = new Set(boardIssues(args.root, baseFiles, headIds).issues.map(issueKey));
-	const after = boardIssues(args.root, projected, headIds).issues;
-	const introduced = after.filter((i) => !before.has(issueKey(i)));
-	if (introduced.length === 0) return { projected };
-
-	const older = after.length - introduced.length;
-	const reason = [
-		`pi-board: ${BOARD_DIR}/ would have ${introduced.length} new problem(s) after this change, so nothing was written (line numbers refer to the file after your change):`,
-		...introduced.slice(0, 30).map(formatIssue),
-		...(introduced.length > 30 ? [`- ... and ${introduced.length - 30} more`] : []),
-		"Fix these and resubmit the same call." + (older > 0 ? ` (${older} older problem(s) elsewhere in ${BOARD_DIR}/ are not counted here.)` : ""),
-	].join("\n");
-	return { reason, projected };
-}
-
-// ---------------------------------------------------------------------------------------------
-// bash
-// ---------------------------------------------------------------------------------------------
 
 const BOARD_PATH_RE = /docs\/board(?:\/|\b)/;
 const REDIRECT_RE = /(?:^|[^>=-])\d*>{1,2}\s*(["']?)([^\s"';&|<>]+)\1/g;
@@ -218,10 +231,4 @@ export function bashWritesBoard(command: string): boolean {
 	return false;
 }
 
-export const BASH_BOARD_REASON =
-	`pi-board: do not modify ${BOARD_DIR}/ through bash. Use the edit or write tool, which validates the plan documents ` +
-	"(only the lead agent may change them; members and subagents report the needed change to the lead instead).";
-
-export const MEMBER_BOARD_REASON =
-	`pi-board: only the lead agent may modify ${BOARD_DIR}/. Do not write it; describe the plan change you need ` +
-	"in your report to the lead (team_report or your final answer) and let the lead record it.";
+export const MEMBER_BOARD_REASON = `pi-board: Only the lead may change ${BOARD_DIR}/. Report the needed changes to the lead.`;

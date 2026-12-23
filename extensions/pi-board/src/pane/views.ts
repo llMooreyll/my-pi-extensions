@@ -411,9 +411,10 @@ export interface ChangesFilter {
 
 export function changeRows(log: ChangeLog, currentSession: string, filter: ChangesFilter, opt: ViewOptions): Row[] {
 	const want = filter.task ? canonicalId(filter.task) : undefined;
-	const groups = log.groups(
-		(c) => (filter.showPlan || c.category !== "plan") && (!want || (c.task !== undefined && canonicalId(c.task) === want)),
-	);
+	const groups = log.groups((c) => {
+		if (!filter.showPlan && c.category === "plan") return false;
+		return !want || (c.task ?? "").split(",").some((id) => canonicalId(id.trim()) === want);
+	});
 	const rows: Row[] = [];
 	if (filter.task) {
 		rows.push({ key: "filter", selectable: false, lines: [` ${style.cyan(`filter: ${filter.task}`)} ${style.gray("· f clears")}`] });

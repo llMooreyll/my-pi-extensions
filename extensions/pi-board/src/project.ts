@@ -1,11 +1,11 @@
 // Project, actor and plan-file helpers (DESIGN §2, §4.1, §6.1).
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, opendirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { BOARD_DIR } from "./shared/parse.ts";
-import type { Actor, BoardFile } from "./shared/types.ts";
+import type { Actor, BoardFile, ValidationContext } from "./shared/types.ts";
 
 export interface ProjectInfo {
 	/** `git rev-parse --show-toplevel` of the process cwd (the worktree root for team members). */
@@ -90,8 +90,72 @@ export function resolveTarget(path: string, cwd: string): string {
 /** Repo-relative POSIX path; the absolute path when the target lies outside the root. */
 export function toRepoPath(abs: string, root: string): string {
 	const rel = relative(root, abs);
-	if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return abs;
+	if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return abs;
 	return rel.split(sep).join("/");
+}
+
+/** A member may address a file in its own checkout or in the main checkout. */
+export function projectTarget(abs: string, project: ProjectInfo): { root: string; path: string } | undefined {
+	for (const root of [project.root, project.mainRoot]) {
+		const path = toRepoPath(abs, root);
+		if (!isAbsolute(path)) return { root, path };
+	}
+	return undefined;
+}
+
+export function isIgnored(root: string, path: string): boolean {
+	return path.startsWith(".git/") || git(["check-ignore", "-q", "--", path], root) !== undefined;
+}
+
+/** Bounded breadth-first search; never descend through symlinks. */
+function indexLinkTargets(root: string): Map<string, string[]> {
+	const files = new Map<string, string[]>();
+	const dirs = [root];
+	let budget = 5000;
+	for (const dir of dirs) {
+		let handle;
+		try {
+			handle = opendirSync(dir);
+			while (budget > 0) {
+				const entry = handle.readSync();
+				if (!entry) break;
+				budget--;
+				if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+				const path = join(dir, entry.name);
+				if (entry.isDirectory() && dirs.length < 128) dirs.push(path);
+				if (!entry.isFile()) continue;
+				const matches = files.get(entry.name) ?? [];
+				if (matches.length < 3) matches.push(path);
+				files.set(entry.name, matches);
+			}
+		} catch {
+			// An unreadable directory should not prevent validation.
+		} finally {
+			handle?.closeSync();
+		}
+		if (!budget) break;
+	}
+	return files;
+}
+
+/** Build the file index only on the first missing link of this validation pass. */
+export function linkHintContext(root: string): Pick<ValidationContext, "canSuggestAnchors" | "suggestFiles"> {
+	let files: Map<string, string[]> | undefined;
+	return {
+		canSuggestAnchors(path) {
+			try {
+				return !isAbsolute(toRepoPath(realpathSync(join(root, path)), realpathSync(root)));
+			} catch {
+				return false;
+			}
+		},
+		suggestFiles(target, from) {
+			files ??= indexLinkTargets(root);
+			const dir = dirname(join(root, from));
+			const encodePart = (part: string) => encodeURIComponent(part).replace(/\(/g, "%28").replace(/\)/g, "%29");
+			return (files.get(basename(target)) ?? []).map((path) => relative(dir, path).split(sep).map(encodePart).join("/"));
+		},
+	};
 }
 
 export function isPlanPath(repoPath: string): boolean {
@@ -99,13 +163,14 @@ export function isPlanPath(repoPath: string): boolean {
 }
 
 /** Top-level `docs/board/*.md` of a directory as repo-relative path -> content. */
-export function readBoardDir(root: string): Map<string, string> {
+export function readBoardDir(root: string, onError?: (path: string) => void): Map<string, string> {
 	const out = new Map<string, string>();
 	const dir = join(root, BOARD_DIR);
 	let names: string[];
 	try {
 		names = readdirSync(dir);
-	} catch {
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") onError?.(BOARD_DIR);
 		return out;
 	}
 	for (const name of names.sort()) {
@@ -115,7 +180,7 @@ export function readBoardDir(root: string): Map<string, string> {
 			if (!statSync(full).isFile()) continue;
 			out.set(`${BOARD_DIR}/${name}`, readFileSync(full, "utf8"));
 		} catch {
-			// unreadable file: the parser simply does not see it
+			onError?.(join(BOARD_DIR, name));
 		}
 	}
 	return out;
