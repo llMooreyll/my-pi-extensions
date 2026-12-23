@@ -24,6 +24,8 @@ Pi Coding Agent 的外语学习与 Prompt 写作检查扩展。基于 [mackt/pi-
 | `/flashcards` | 管理生词闪卡 |
 | `/review` | 进入单词复习会话 |
 
+执行 `/lang check off` 后，状态栏显示 `lang off`。开启自动翻译后，状态栏显示 `auto`。
+
 ## 安装
 
 ```zsh

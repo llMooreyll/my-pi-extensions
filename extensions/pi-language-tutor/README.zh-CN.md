@@ -122,6 +122,8 @@ agent 回复后按 `alt+t`（macOS 上是 ⌥T）或运行 `/translate`。每个
 | `/lang model default`                  | 跟随会话模型                                                    |
 | `/lang context on` \| `off`            | 翻译时携带完整会话上下文（默认关闭）                            |
 
+执行 `/lang check off` 后，状态栏显示 `lang off`。开启自动翻译后，状态栏显示 `auto`。
+
 ## 配置
 
 配置保存在 `~/.pi/agent/language-learn.json`。

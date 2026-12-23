@@ -25,8 +25,8 @@ export const STATUS_KEY = 'language-learn'
 export function updateStatus(ctx: ExtensionContext, cfg: Config): void {
   if (!ctx.hasUI) return
   const parts: string[] = []
-  if (cfg.check === 'off') parts.push('✏ lang off')
-  if (cfg.auto) parts.push('🌐 auto')
+  if (cfg.check === 'off') parts.push('lang off')
+  if (cfg.auto) parts.push('auto')
   ctx.ui.setStatus(STATUS_KEY, parts.length > 0 ? parts.join('  ') : undefined)
 }
 
