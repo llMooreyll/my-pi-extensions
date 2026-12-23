@@ -24,7 +24,7 @@
 |---|---|
 | `/board init` | 在当前项目创建 `docs/board/` 与三个空文件 |
 | `/board` | 打开或关闭面板窗格 |
-| `Alt+J` | 列出子代理与团队成员，选中后跳到它所在的后台窗格 |
+| `Alt+J` | 列出子代理与团队成员，选中后跳到它所在的窗格 |
 
 ## 面板
 
@@ -62,7 +62,9 @@
 
 ## 后台窗格
 
-配合本仓库修改过的 [pi-interactive-subagents](../pi-interactive-subagents)：tmux 下子代理与团队成员默认放进每个主 pi 一个的后台 window（`agents:<项目目录名>`，平铺，窗格标题 `sub:名字` / `team:名字`），主 window 只留 pi 和面板。在 subagent / team widget 上点击某一行（全屏模式），或按 `Alt+J` 选择，可跳到对应窗格；`prefix + l` 返回。`PI_SUBAGENT_TMUX_LAYOUT=split` 恢复原来的分屏方式。
+Board 在自己的 tmux 窗格上设置 `@pi_board=1`。配合本仓库的 [pi-interactive-subagents](../pi-interactive-subagents)，主 pi 每次启动子代理或团队成员时都会检查所在 window。默认情况下，有存活的 Board 窗格时，新代理在后台 window 左右等宽排列；没有时，在主 pi 旁边分屏。用 `/board` 开关面板只影响后续启动的代理，不移动已有窗格。
+
+在全屏模式下点击 subagent / team widget 的一行，或按 `Alt+J` 选择代理，即可跳到对应窗格。从后台 window 返回用 `prefix + l`。要固定布局，可在启动 pi 前设置 `PI_SUBAGENT_TMUX_LAYOUT=split`（当前 window）或 `window`（后台）。
 
 ## 安装
 

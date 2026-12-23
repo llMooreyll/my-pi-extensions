@@ -40,9 +40,21 @@
 ## 支持的终端复用器
 
 - cmux
-- tmux（`tmux new -A -s pi`）：子代理和团队成员默认放在后台 window `agents:<目录名>`；设置 `PI_SUBAGENT_TMUX_LAYOUT=split` 改回分屏。
+- tmux（`tmux new -A -s pi`）：默认根据 Board 窗格的位置选择布局。
 - zellij（`zellij --session pi`）
 - WezTerm
+
+### tmux 布局
+
+在启动 Pi 前设置 `PI_SUBAGENT_TMUX_LAYOUT`，控制新建、恢复的子代理和团队成员放在哪里：
+
+| 值 | 行为 |
+|---|---|
+| `auto`（默认） | 主 Pi 所在 window 有存活的 [Board](../pi-board) 窗格（`@pi_board=1`）时使用后台 window，否则在主 Pi 右侧分屏。查询失败时使用后台 window。 |
+| `split` | 始终在父代理右侧分屏，不重排其他窗格。 |
+| `window` | 始终使用后台 window。 |
+
+自动模式每次启动时重新判断，不移动已运行的代理。后台代理派生的子代理沿用其后台 window。`agents:<目录名>` 中的窗格从左到右等宽排列，不额外限制最小宽度；tmux 拒绝继续分屏时，另开带 `-2`、`-3` 等后缀的 window。
 
 ## 安装
 
