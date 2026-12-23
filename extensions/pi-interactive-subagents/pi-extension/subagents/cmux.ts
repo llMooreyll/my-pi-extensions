@@ -741,13 +741,22 @@ function createCmuxSplitSurface(
   }
 }
 
-/**
- * tmux layout for agent panes. `window` (default) keeps every subagent and team
- * member pane of this pi process in one background window; `split` puts each pane
- * next to the parent pane.
- */
+/** Auto follows the live Board pane, not the focused window or a previous launch. */
 function tmuxLayout(): "window" | "split" {
-  return (process.env.PI_SUBAGENT_TMUX_LAYOUT ?? "").trim().toLowerCase() === "split" ? "split" : "window";
+  const layout = process.env.PI_SUBAGENT_TMUX_LAYOUT?.trim().toLowerCase();
+  if (layout === "split" || layout === "window") return layout;
+
+  // A child already in an agent window must keep using that window.
+  if (process.env.PI_SUBAGENT_TMUX_WINDOW?.trim()) return "window";
+  const parent = process.env.TMUX_PANE;
+  if (!parent) return "window";
+  try {
+    const panes = tmuxSync(["list-panes", "-t", parent, "-F", "#{pane_dead}:#{@pi_board}"]);
+    return !panes || panes.split("\n").includes("0:1") ? "window" : "split";
+  } catch {
+    // Do not split the main pane if its window could not be inspected.
+    return "window";
+  }
 }
 
 /** Background window of this pi process: its id and overflow ordinal (1 for the first window). */
@@ -819,13 +828,13 @@ function agentPaneTitle(agent: AgentPaneInfo): string {
  */
 function splitAgentWindow(windowId: string): string | null {
   try {
-    tmuxSync(["select-layout", "-t", windowId, "tiled"]);
+    tmuxSync(["select-layout", "-t", windowId, "even-horizontal"]);
   } catch {
-    // Tiling only makes room for the split below; the split decides.
+    // Rebalancing only makes room for the split below; the split decides.
   }
   let paneId: string;
   try {
-    paneId = tmuxSync(["split-window", "-d", "-t", windowId, "-P", "-F", "#{pane_id}"]);
+    paneId = tmuxSync(["split-window", "-d", "-h", "-t", windowId, "-P", "-F", "#{pane_id}"]);
   } catch {
     return null;
   }
@@ -833,7 +842,7 @@ function splitAgentWindow(windowId: string): string | null {
     throw new Error(`Unexpected tmux split-window output: ${paneId}`);
   }
   try {
-    tmuxSync(["select-layout", "-t", windowId, "tiled"]);
+    tmuxSync(["select-layout", "-t", windowId, "even-horizontal"]);
   } catch {
     // Cosmetic: the pane exists either way.
   }
@@ -915,14 +924,10 @@ function createTmuxWindowPane(agent: AgentPaneInfo): string {
   return placeAgentPane(opened.paneId, opened.windowId, title);
 }
 
-/**
- * Env assignment that lets child pi processes (subagents, team members) reuse this
- * process's agent window instead of opening their own.
- */
-export function agentWindowEnvParts(): string[] {
-  if (tmuxLayout() !== "window") return [];
-  const current = currentAgentWindow();
-  return current ? [`PI_SUBAGENT_TMUX_WINDOW=${shellEscape(current.id)}`] : [];
+/** Inherit the window chosen for this pane, even if another launch has since changed the layout. */
+export function agentWindowEnvParts(surface: string): string[] {
+  const windowId = surfaceWindowId(surface);
+  return windowId ? [`PI_SUBAGENT_TMUX_WINDOW=${shellEscape(windowId)}`] : [];
 }
 
 /** Window that a pane from createSurface lives in; undefined for split-layout panes. */
@@ -951,8 +956,8 @@ export function focusMuxPane(paneId: string, windowId?: string): boolean {
  * For cmux: the first call creates a right-split pane; subsequent calls add
  * tabs to that same pane (avoiding ever-narrower splits).
  * For zellij: chooses a tab-aware tiled or stacked placement.
- * For tmux: a pane in the background window (default), or split behavior with
- * PI_SUBAGENT_TMUX_LAYOUT=split.
+ * For tmux: split beside the parent unless Board occupies the window.
+ * PI_SUBAGENT_TMUX_LAYOUT=split or window overrides the default auto mode.
  * For wezterm: falls back to split behavior.
  *
  * Returns an identifier (`surface:42` in cmux, `%12` in tmux, `pane:7` in zellij, `42` in wezterm).

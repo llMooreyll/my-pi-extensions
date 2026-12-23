@@ -26,7 +26,7 @@ export function inTmux(): boolean {
 
 export interface PaneController {
 	isOpen(): boolean;
-	/** Returns false when tmux refused to split. */
+	/** Returns false when tmux could not create or mark the board pane. */
 	open(args: PaneArgs): boolean;
 	close(): void;
 }
@@ -56,8 +56,15 @@ export function createPaneController(): PaneController {
 			].join(" ");
 			// -d keeps keyboard focus in the agent pane.
 			const out = tmux(["split-window", "-h", "-l", "40%", "-d", "-t", process.env.TMUX_PANE as string, "-P", "-F", "#{pane_id}", command]);
-			paneId = out?.trim() || undefined;
-			return paneId !== undefined;
+			const created = out?.trim();
+			if (!created) return false;
+			// Subagents look for this pane-local marker in their parent window.
+			if (tmux(["set-option", "-p", "-t", created, "@pi_board", "1"]) === undefined) {
+				tmux(["kill-pane", "-t", created]);
+				return false;
+			}
+			paneId = created;
+			return true;
 		},
 		close() {
 			if (paneId && isOpen()) tmux(["kill-pane", "-t", paneId]);

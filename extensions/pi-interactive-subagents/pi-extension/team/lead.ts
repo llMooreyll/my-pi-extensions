@@ -746,7 +746,7 @@ export function registerTeamLead(pi: ExtensionAPI, deps: TeamLeadDeps): void {
         if (process.env.PI_CODING_AGENT_DIR) {
           env.push(`PI_CODING_AGENT_DIR=${shellEscape(process.env.PI_CODING_AGENT_DIR)}`);
         }
-        env.push(...agentWindowEnvParts());
+        env.push(...agentWindowEnvParts(surface));
         const args = [
           "pi",
           "--session", shellEscape(sessionFile),
